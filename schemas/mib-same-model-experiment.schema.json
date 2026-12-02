@@ -155,6 +155,23 @@
             }
           }
         },
+        "memory_token_limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "B0": { "type": ["integer", "null"], "minimum": 1 },
+            "B1": { "type": ["integer", "null"], "minimum": 1 },
+            "B2": { "type": ["integer", "null"], "minimum": 1 },
+            "B3": { "type": ["integer", "null"], "minimum": 1 }
+          }
+        },
+        "budget_tokenizer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "structured_output_mode": {
+          "enum": ["prompt", "json_object", "json_schema"]
+        },
         "observe_decisions": {
           "type": "boolean"
         },

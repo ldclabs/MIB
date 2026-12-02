@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/archive/MIB-Scoring.md sha256=c0d15c7daf13f5876ddb3f0e89219697f95dca54581ee02ee89fb65fcad4d951 -->
 # MIB 计分与统计度量规范
 
 > **已废弃的设计草案。** 仅保留用于设计推导背景与历史记录。规范文本见 [`docs/cn/MIB-Specification.md`](../MIB-Specification.md)；若二者存在分歧，以 Specification 和参考实现为准。

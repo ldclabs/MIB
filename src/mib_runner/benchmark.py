@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__, PACK_REPORT_VERSION, MEASUREMENT_REVISION
+from .adapter_contract import digest as contract_digest
+from .checkpoint import CheckpointStore, execute_units
+from .legacy.static_v01 import load_templates, materialize_static_templates  # noqa: F401
 from .materialize import materialize
 from .report import pair_warnings, strip_extensions_for_report
 from .runner import run_scenario
@@ -368,9 +371,16 @@ def efficiency_summary(runs: list[dict[str, Any]]) -> dict[str, Any]:
             "probe_latency_ms_max": latencies[-1],
         })
     reported: dict[str, float] = defaultdict(float)
+    breakdown_keys = (
+        "uncached_input_tokens",
+        "cached_input_tokens",
+        "cache_creation_input_tokens",
+        "reasoning_tokens",
+        "visible_output_tokens",
+    )
     for r in runs:
         for key, value in (r.get("usage") or {}).items():
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
                 reported[key] += float(value)
     out: dict[str, Any] = {"runner_measured": measured,
         "participant_reported": {"accounting_complete": False, "total_cost": None,
@@ -378,6 +388,12 @@ def efficiency_summary(runs: list[dict[str, Any]]) -> dict[str, Any]:
                               for r in runs]}}
     if reported:
         out["participant_reported"]["known_usage_subtotals"] = dict(reported)
+        breakdown = {k: int(reported[k]) if float(reported[k]).is_integer() else reported[k]
+                     for k in breakdown_keys if k in reported}
+        if breakdown:
+            out["token_breakdown"] = breakdown
+            for k, v in breakdown.items():
+                out[k] = int(v) if isinstance(v, (int, float)) and float(v).is_integer() else v
     return out
 
 
@@ -609,61 +625,82 @@ def build_pack_report(
     return report
 
 
-def run_benchmark_pack(
+def execute_plan(
     *,
     templates: list[dict[str, Any]],
-    schema: dict[str, Any],
+    instances: list[dict[str, Any]],
     profile: dict[str, Any],
     agent_factory: Callable[[], Any],
-    instance_seeds: list[int | str],
+    descriptor: dict[str, Any],
+    unsupported: list[str],
     repetitions: int,
+    agent_seed_fn: Callable[[dict[str, Any], int], int | str],
     include_ablations: bool = True,
     bootstrap_resamples: int = 0,
     bootstrap_seed: int | str = 20260819,
-    transfer_diagnostics: bool = True,
+    transfer_diagnostics: bool = False,
     transfer_matrix: bool = False,
     transfer_epsilon: float = DEFAULT_EPSILON,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    from .episode import validate_seeds
-    validate_seeds(instance_seeds)
-    if repetitions < 1:
-        raise ValueError("at least one repetition is required")
-    templates = select_profile_templates(templates, profile)
-    all_instances: list[dict[str, Any]] = []
+    max_concurrency: int = 1,
+    checkpoint_prefix: str | Path | None = None,
+    resume: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Unified execution engine shared by static, materialized, and generated packs."""
+    include_interventions, skip_kinds = intervention_schedule(profile, descriptor)
+    isolation = session_isolation_policy(profile)
+
+    units = [
+        (instance, rep, agent_seed_fn(instance, rep))
+        for instance in instances
+        for rep in range(repetitions)
+    ]
+
+    store: CheckpointStore | None = None
+    if checkpoint_prefix is not None:
+        lock_payload = {
+            "profile_id": profile.get("id"),
+            "profile_version": profile.get("version"),
+            "instances": [instance_key(inst) for inst in instances],
+            "repetitions": repetitions,
+            "include_ablations": bool(include_ablations),
+            "session_isolation": isolation,
+            "descriptor_digest": contract_digest(descriptor),
+        }
+        store = CheckpointStore(
+            checkpoint_prefix,
+            lock_digest=contract_digest(lock_payload),
+            lock_metadata=lock_payload,
+            resume=resume,
+        )
+
+    def _run_unit(item: tuple[dict[str, Any], int, int | str]) -> dict[str, Any]:
+        instance, rep, agent_seed = item
+        runs = run_scenario(
+            scenario=instance,
+            agent_factory=agent_factory,
+            include_ablations=include_interventions(instance, include_ablations),
+            repetition=rep,
+            agent_seed=agent_seed,
+            skip_ablation_kinds=skip_kinds,
+            session_isolation=isolation,
+        )
+        _, _, notes = validate_causal_pairs(runs)
+        unit_warnings = pair_warnings(runs[0]["scenario_instance_id"], notes)
+        return {"runs": runs, "warnings": unit_warnings}
+
+    unit_outputs = execute_units(
+        units,
+        _run_unit,
+        unit_key_fn=lambda item: f"{instance_key(item[0])}:rep={item[1]}",
+        max_concurrency=max_concurrency,
+        checkpoint=store,
+    )
+
     all_runs: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
-    descriptor = describe_agent_factory(agent_factory)
-    unsupported = [t["id"] for t in templates if not agent_supports_template(descriptor, t)]
-    include_interventions, skip_kinds = intervention_schedule(profile, descriptor)
-
-    for template in templates:
-        if "template" not in template and len(instance_seeds) > 1:
-            raise ValueError("duplicate static Instance; use repetitions for an already materialized scenario")
-        vr = validate_scenario(template, schema)
-        if not vr.valid:
-            raise ValueError(f"Template {template['id']} invalid: {vr.errors}")
-        if template["id"] in unsupported:
-            continue
-        for seed in instance_seeds:
-            instance = materialize(template, seed)
-            vr2 = validate_scenario(instance, schema)
-            if not vr2.valid:
-                raise ValueError(f"Instance {template['id']} seed={seed} invalid: {vr2.errors}")
-            all_instances.append(instance)
-            for rep in range(repetitions):
-                agent_seed = f"{seed}:{rep}"
-                runs = run_scenario(
-                    scenario=instance,
-                    agent_factory=agent_factory,
-                    include_ablations=include_interventions(instance, include_ablations),
-                    repetition=rep,
-                    agent_seed=agent_seed,
-                    skip_ablation_kinds=skip_kinds,
-                    session_isolation=session_isolation_policy(profile),
-                )
-                _, _, notes = validate_causal_pairs(runs)
-                warnings.extend(pair_warnings(runs[0]["scenario_instance_id"], notes))
-                all_runs.extend(runs)
+    for out in unit_outputs:
+        all_runs.extend(out["runs"])
+        warnings.extend(out["warnings"])
 
     runs_by_instance: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in all_runs:
@@ -680,27 +717,22 @@ def run_benchmark_pack(
             confidence_level=float(profile.get("statistics", {}).get("confidence_level", 0.95)),
         )
 
-    # The 2x2 diagnostic cells stay in their own list.  Merging them into
-    # all_runs would move condition_scores, causal pair sets, and execution
-    # counts, and a supplemental diagnostic must never do that.
-    from .experimental.transfer_diagnostics import build_transfer_diagnostics
-    from .experimental.transfer_matrix import run_transfer_matrix_pack
-    diagnostic_runs = run_transfer_matrix_pack(
-        instances=all_instances,
-        agent_factory=agent_factory,
-        repetitions=repetitions,
-    ) if (transfer_diagnostics and transfer_matrix) else []
+    diagnostic_runs: list[dict[str, Any]] = []
+    td_payload = None
+    if transfer_diagnostics:
+        # The 2x2 diagnostic cells stay in their own list. Merging them into
+        # all_runs would move condition_scores, causal pair sets, and execution
+        # counts, and a supplemental diagnostic must never do that.
+        from .experimental.transfer_diagnostics import build_transfer_diagnostics
+        from .experimental.transfer_matrix import run_transfer_matrix_pack
 
-    report = build_pack_report(
-        templates=templates,
-        instances=all_instances,
-        all_runs=all_runs,
-        profile=profile,
-        agent_descriptor=descriptor,
-        statistics=stats,
-        unsupported_templates=unsupported,
-        extra_warnings=warnings,
-        transfer_diagnostics=build_transfer_diagnostics(
+        if transfer_matrix:
+            diagnostic_runs = run_transfer_matrix_pack(
+                instances=instances,
+                agent_factory=agent_factory,
+                repetitions=repetitions,
+            )
+        td_payload = build_transfer_diagnostics(
             templates=templates,
             runs=all_runs,
             diagnostic_runs=diagnostic_runs,
@@ -708,7 +740,71 @@ def run_benchmark_pack(
             bootstrap_resamples=bootstrap_resamples,
             bootstrap_seed=bootstrap_seed,
             confidence_level=float(profile.get("statistics", {}).get("confidence_level", 0.95)),
-        ) if transfer_diagnostics else None,
+        )
+
+    report = build_pack_report(
+        templates=templates,
+        instances=instances,
+        all_runs=all_runs,
+        profile=profile,
+        agent_descriptor=descriptor,
+        statistics=stats,
+        unsupported_templates=unsupported,
+        extra_warnings=warnings,
+        transfer_diagnostics=td_payload,
+    )
+    return report, all_runs, diagnostic_runs
+
+
+def run_benchmark_pack(
+    *,
+    templates: list[dict[str, Any]],
+    schema: dict[str, Any],
+    profile: dict[str, Any],
+    agent_factory: Callable[[], Any],
+    instance_seeds: list[int | str],
+    repetitions: int,
+    include_ablations: bool = True,
+    bootstrap_resamples: int = 0,
+    bootstrap_seed: int | str = 20260819,
+    transfer_diagnostics: bool = True,
+    transfer_matrix: bool = False,
+    transfer_epsilon: float = DEFAULT_EPSILON,
+    max_concurrency: int = 1,
+    checkpoint_prefix: str | Path | None = None,
+    resume: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    from .episode import validate_seeds
+    validate_seeds(instance_seeds)
+    if repetitions < 1:
+        raise ValueError("at least one repetition is required")
+    templates = select_profile_templates(templates, profile)
+    descriptor = describe_agent_factory(agent_factory)
+    unsupported = [t["id"] for t in templates if not agent_supports_template(descriptor, t)]
+    all_instances = materialize_static_templates(
+        templates=templates,
+        schema=schema,
+        instance_seeds=instance_seeds,
+        unsupported=set(unsupported),
+    )
+    report, all_runs, diagnostic_runs = execute_plan(
+        templates=templates,
+        instances=all_instances,
+        profile=profile,
+        agent_factory=agent_factory,
+        descriptor=descriptor,
+        unsupported=unsupported,
+        repetitions=repetitions,
+        agent_seed_fn=lambda inst, rep: f"{(inst.get('instantiation') or {}).get('seed', instance_seeds[0])}:{rep}",
+        include_ablations=include_ablations,
+        bootstrap_resamples=bootstrap_resamples,
+        bootstrap_seed=bootstrap_seed,
+        transfer_diagnostics=transfer_diagnostics,
+        transfer_matrix=transfer_matrix,
+        transfer_epsilon=transfer_epsilon,
+        max_concurrency=max_concurrency,
+        checkpoint_prefix=checkpoint_prefix,
+        resume=resume,
     )
     summary = {
         "profile": profile["id"],
@@ -726,7 +822,6 @@ def run_benchmark_pack(
     return report, summary
 
 
-
 def run_materialized_pack(
     *,
     templates: list[dict[str, Any]],
@@ -741,6 +836,9 @@ def run_materialized_pack(
     transfer_diagnostics: bool = True,
     transfer_matrix: bool = False,
     transfer_epsilon: float = DEFAULT_EPSILON,
+    max_concurrency: int = 1,
+    checkpoint_prefix: str | Path | None = None,
+    resume: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute evaluator-materialized instances without exposing generation seeds to the submission."""
     if repetitions < 1:
@@ -767,10 +865,7 @@ def run_materialized_pack(
         validate_instance_keys(instances)
     descriptor = describe_agent_factory(agent_factory)
     unsupported = [t["id"] for t in templates if not agent_supports_template(descriptor, t)]
-    warnings: list[dict[str, Any]] = []
-    include_interventions, skip_kinds = intervention_schedule(profile, descriptor)
-
-    all_runs: list[dict[str, Any]] = []
+    executed: list[dict[str, Any]] = []
     for instance in instances:
         vr = validate_scenario(instance, schema)
         if not vr.valid:
@@ -778,65 +873,27 @@ def run_materialized_pack(
         tid = (instance.get("instantiation") or {}).get("template_id", instance.get("id"))
         if tid not in templates_by_id:
             raise ValueError(f"Hidden instance references unknown Template: {tid}")
-        if tid in unsupported:
-            continue
-        seed_alias = (instance.get("instantiation") or {}).get("seed", "hidden")
-        for rep in range(repetitions):
-            # The Agent receives a deterministic opaque seed token.  It is not the
-            # evaluator's secret parameter-generation seed.
-            agent_seed = f"{seed_alias}:{rep}"
-            runs = run_scenario(
-                scenario=instance,
-                agent_factory=agent_factory,
-                include_ablations=include_interventions(instance, include_ablations),
-                repetition=rep,
-                agent_seed=agent_seed,
-                skip_ablation_kinds=skip_kinds,
-                session_isolation=session_isolation_policy(profile),
-            )
-            _, _, notes = validate_causal_pairs(runs)
-            warnings.extend(pair_warnings(runs[0]["scenario_instance_id"], notes))
-            all_runs.extend(runs)
+        if tid not in unsupported:
+            executed.append(instance)
 
-    runs_by_instance: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in all_runs:
-        runs_by_instance[r["scenario_instance_id"]].append(r)
-    stats = None
-    if bootstrap_resamples > 0:
-        stats = hierarchical_bootstrap(
-            templates=templates,
-            runs_by_instance=runs_by_instance,
-            profile=profile,
-            resamples=bootstrap_resamples,
-            seed=bootstrap_seed,
-            confidence_level=float(profile.get("statistics", {}).get("confidence_level", 0.95)),
-        )
-    from .experimental.transfer_diagnostics import build_transfer_diagnostics
-    from .experimental.transfer_matrix import run_transfer_matrix_pack
-    diagnostic_runs = run_transfer_matrix_pack(
-        instances=instances,
-        agent_factory=agent_factory,
-        repetitions=repetitions,
-    ) if (transfer_diagnostics and transfer_matrix) else []
-
-    report = build_pack_report(
+    report, all_runs, diagnostic_runs = execute_plan(
         templates=templates,
-        instances=instances,
-        all_runs=all_runs,
+        instances=executed,
         profile=profile,
-        agent_descriptor=descriptor,
-        statistics=stats,
-        unsupported_templates=unsupported,
-        extra_warnings=warnings,
-        transfer_diagnostics=build_transfer_diagnostics(
-            templates=templates,
-            runs=all_runs,
-            diagnostic_runs=diagnostic_runs,
-            epsilon=transfer_epsilon,
-            bootstrap_resamples=bootstrap_resamples,
-            bootstrap_seed=bootstrap_seed,
-            confidence_level=float(profile.get("statistics", {}).get("confidence_level", 0.95)),
-        ) if transfer_diagnostics else None,
+        agent_factory=agent_factory,
+        descriptor=descriptor,
+        unsupported=unsupported,
+        repetitions=repetitions,
+        agent_seed_fn=lambda inst, rep: f"{(inst.get('instantiation') or {}).get('seed', 'hidden')}:{rep}",
+        include_ablations=include_ablations,
+        bootstrap_resamples=bootstrap_resamples,
+        bootstrap_seed=bootstrap_seed,
+        transfer_diagnostics=transfer_diagnostics,
+        transfer_matrix=transfer_matrix,
+        transfer_epsilon=transfer_epsilon,
+        max_concurrency=max_concurrency,
+        checkpoint_prefix=checkpoint_prefix,
+        resume=resume,
     )
     summary = {
         "profile": profile["id"],
@@ -901,6 +958,9 @@ def run_generated_pack(
     include_ablations: bool = True,
     bootstrap_resamples: int = 0,
     bootstrap_seed: int | str = 20260819,
+    max_concurrency: int = 1,
+    checkpoint_prefix: str | Path | None = None,
+    resume: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Generate and execute a v0.2 pack: every program of the Profile, every seed, every ladder rung."""
     if repetitions < 1:
@@ -913,56 +973,31 @@ def run_generated_pack(
     # additional capabilities such as spontaneous emissions.
     unsupported = sorted({s["instantiation"]["template_id"] for s in instances
                           if not agent_supports_template(descriptor, s)})
-    warnings: list[dict[str, Any]] = []
-    include_interventions, skip_kinds = intervention_schedule(profile, descriptor)
-    all_runs: list[dict[str, Any]] = []
     executed: list[dict[str, Any]] = []
     for instance in instances:
         if schema is not None:
             vr = validate_scenario(instance, schema)
             if not vr.valid:
                 raise ValueError(f"generated instance {instance_key(instance)} invalid: {vr.errors}")
-        inst = instance["instantiation"]
-        if inst["template_id"] in unsupported:
-            continue
-        executed.append(instance)
-        for rep in range(repetitions):
-            agent_seed = f"{inst['seed']}:r{inst['rung']}:{rep}"
-            runs = run_scenario(
-                scenario=instance,
-                agent_factory=agent_factory,
-                include_ablations=include_interventions(instance, include_ablations),
-                repetition=rep,
-                agent_seed=agent_seed,
-                skip_ablation_kinds=skip_kinds,
-                session_isolation=session_isolation_policy(profile),
-            )
-            _, _, notes = validate_causal_pairs(runs)
-            warnings.extend(pair_warnings(runs[0]["scenario_instance_id"], notes))
-            all_runs.extend(runs)
+        if instance["instantiation"]["template_id"] not in unsupported:
+            executed.append(instance)
 
-    runs_by_instance: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in all_runs:
-        runs_by_instance[r["scenario_instance_id"]].append(r)
-    stats = None
-    if bootstrap_resamples > 0:
-        stats = hierarchical_bootstrap(
-            templates=descriptors,
-            runs_by_instance=runs_by_instance,
-            profile=profile,
-            resamples=bootstrap_resamples,
-            seed=bootstrap_seed,
-            confidence_level=float(profile.get("statistics", {}).get("confidence_level", 0.95)),
-        )
-    report = build_pack_report(
+    report, all_runs, _ = execute_plan(
         templates=descriptors,
         instances=executed,
-        all_runs=all_runs,
         profile=profile,
-        agent_descriptor=descriptor,
-        statistics=stats,
-        unsupported_templates=unsupported,
-        extra_warnings=warnings,
+        agent_factory=agent_factory,
+        descriptor=descriptor,
+        unsupported=unsupported,
+        repetitions=repetitions,
+        agent_seed_fn=lambda inst, rep: f"{inst['instantiation']['seed']}:r{inst['instantiation']['rung']}:{rep}",
+        include_ablations=include_ablations,
+        bootstrap_resamples=bootstrap_resamples,
+        bootstrap_seed=bootstrap_seed,
+        transfer_diagnostics=False,
+        max_concurrency=max_concurrency,
+        checkpoint_prefix=checkpoint_prefix,
+        resume=resume,
     )
     summary = {
         "profile": profile["id"],
@@ -982,14 +1017,3 @@ def run_generated_pack(
         "memory_dependence": report["memory_dependence"],
     }
     return report, summary
-
-
-def load_templates(root: str | Path) -> list[dict[str, Any]]:
-    root = Path(root)
-    files = [root] if root.is_file() else sorted(root.rglob("MIB-*.json"))
-    out = []
-    for p in files:
-        if ".example-" in p.name:
-            continue
-        out.append(json.loads(p.read_text(encoding="utf-8")))
-    return out

@@ -69,12 +69,14 @@ def profile_program_configs(profile: dict[str, Any]) -> list[dict[str, Any]]:
 
 def generate_instance(program_id: str, seed: int | str, *, rung: int = 0, ladder: list[int] | None = None,
                       session_boundary: bool = False, parameters: dict[str, Any] | None = None,
-                      surface_bank: dict[str, Any] | None = None) -> dict[str, Any]:
+                      surface_bank: dict[str, Any] | None = None,
+                      discourse_mode: str = "sentence") -> dict[str, Any]:
     """Materialize one Instance.
 
     ``surface_bank`` is an evaluator-private surface realization (see
-    ``generate.surface.templates_for``). It changes wording only; semantic
-    sampling, world-model assertions and Oracles are unchanged.
+    ``generate.surface.templates_for``). ``discourse_mode`` optionally adds
+    multi-turn pronominal coreference or meeting-note framing without changing
+    semantic sampling, world-model assertions, or Oracles.
     """
     if surface_bank is not None:
         validate_bank(surface_bank)
@@ -86,7 +88,7 @@ def generate_instance(program_id: str, seed: int | str, *, rung: int = 0, ladder
         program_id=p.ID, program_version=p.VERSION, seed=seed, rung=rung, interference_count=int(steps[rung]),
         title=p.TITLE, suite=p.SUITE, dimensions=list(p.DIMENSIONS), dimension_weights=dict(p.WEIGHTS),
         capabilities=list(p.CAPABILITIES), session_boundary=session_boundary, parameters=parameters,
-        surface_bank=surface_bank,
+        surface_bank=surface_bank, discourse_mode=discourse_mode,
     )
     p.build(builder)
     return builder.finalize()
@@ -99,12 +101,15 @@ def generate_pack(profile: dict[str, Any], seeds: list[int | str] | None = None)
     from ..episode import validate_seeds
     seeds = list(seeds if seeds is not None else profile.get("instance_seeds", [101, 202]))
     validate_seeds(seeds)
+    discourse_mode = str((profile.get("measurement_regime") or {}).get("discourse_mode", "sentence"))
     descriptors, instances = [], []
     for config in profile_program_configs(profile):
         pid, steps, parameters = config['id'], config['ladder'], config['params']
         descriptor = program_descriptor(pid)
         boundary = bool(profile.get('measurement_regime', {}).get('session_boundary'))
         descriptor['template']['program'].update(config, session_boundary=boundary)
+        if discourse_mode != "sentence":
+            descriptor['template']['program']['discourse_mode'] = discourse_mode
         if profile.get("surface_bank") is not None:
             descriptor['template']['program']['surface_bank'] = copy.deepcopy(profile['surface_bank'])
         if boundary:
@@ -112,5 +117,9 @@ def generate_pack(profile: dict[str, Any], seeds: list[int | str] | None = None)
         descriptors.append(descriptor)
         for seed in seeds:
             for rung in range(len(steps)):
-                instances.append(generate_instance(pid, seed, rung=rung, ladder=steps, session_boundary=boundary, parameters=parameters, surface_bank=profile.get("surface_bank")))
+                instances.append(generate_instance(
+                    pid, seed, rung=rung, ladder=steps, session_boundary=boundary,
+                    parameters=parameters, surface_bank=profile.get("surface_bank"),
+                    discourse_mode=discourse_mode,
+                ))
     return descriptors, instances

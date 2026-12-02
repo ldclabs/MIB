@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/harness/evaluation-service-notes.md sha256=15458f5821b74a54b1effb6f93337b5d49617ae3c196c3c1e6dca751f3f2c643 -->
 # MIB 评测服务工程说明
 
 **适用范围：** 排行榜 / 评测服务（Leaderboard / Evaluation Service）

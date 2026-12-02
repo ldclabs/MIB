@@ -84,6 +84,24 @@ Validation: **541 passed, 8 skipped** (same skips). The engineering validation r
 
 On macOS, the full suite passed on Python 3.10, 3.11, 3.12, 3.13 and 3.14. Each interpreter reported 566 passed and 8 skipped. Five skips require the evaluator-private pack and three require Linux namespaces. The 42-unit same-model stub report passed aggregate verification and its fairness audit. Zero units passed the full admission gate and release eligibility was false.
 
+## Implementation 0.15.0 (Comprehensive Source Audit & Architecture Evolution)
+
+Implementation **0.15.0** resolves all seven source-level defects (P0×2, P1×4, P2×1), upgrades statistical inference, token budgeting, surface coverage, and provider telemetry, evolves `mib-memory-backend/0.2`, introduces durable checkpoints and episode-level concurrency, refactors monolithic execution modules, adds zero-boilerplate Python and TypeScript SDKs, and adds automated EN/CN documentation sync checks (`tools/check-doc-sync.py`):
+
+| Category | Implemented in 0.15.0 |
+| --- | --- |
+| P0 policy-twin CFE | `TWIN_CONDITIONS = {"counterfactual_content", "counterfactual_policy"}` accepted across `runner.py`, `dependence.py`, `scoring.py`, and `schemas/mib-report.schema.json`. |
+| P0 retry fairness | `model_clients.py` adds bounded exponential backoff on HTTP 429/502/503/504; `SameModelAgent` & `same_model_calibration.py` separate `recovered_retries` from `terminal_errors` and add cross-arm `retry_rate_balanced` audit checks. |
+| P1 evaluator ergonomics | Native JSON Schema constants (`STRUCTURED_ANSWER_JSON_SCHEMA`, `REMINDER_ENVELOPE_JSON_SCHEMA`) and `structured_output_mode`; safe single-clause declarative scalar stripping (rejecting negation/disjunction/enumeration) and finite controlled plain-text reminder synonyms. |
+| P1 host & server limits | `AgentHost` monotonic TTL eviction + `max_active_sessions` cap; `server.py` enforces `MAX_HTTP_REQUEST_BYTES` before reading bodies (HTTP 413). |
+| P1 sandbox isolation | `bwrap` whitelist rootfs, rootless OCI container builder, hardened `unshare --pid --ipc --fork --mount-proc`, and cgroups v2 physical `MemoryMax` (`memory_limit_mode`) avoiding `RLIMIT_AS` false kills on V8/JVM/Go/Rust. |
+| P1 service hardening | SQLite `WAL` + `busy_timeout=5000`, atomic worker leases & heartbeat renewal, self-contained bundle upload on `POST /submissions`, and Ed25519-signed scoped API tokens (`mibtok_v1`). |
+| P2 socket-free testing | `InMemoryAgentAdapter`, `invoke_http_handler`, and `TCP_BIND_AVAILABLE` socket capability probing with graceful skips in bind-restricted sandboxes. |
+| Science & protocol | `stratified_paired_permutation` & `hierarchical_beta_binomial` + `pooled_with_positive_dimensions` gate (`MIB-Core-0.2-Frozen-Candidate.json`, 12 seeds, `official: false`); unified `o200k_base` tokenizer (`tokenizer.py`) & `interference_words` migration; expanded `surface_bank` (commitments, self-rules, workflow briefs) & opt-in `discourse_mode` (`coreference`, `meeting_notes`); separated cache/reasoning token telemetry (`uncached_input_tokens`, `cached_input_tokens`, `reasoning_tokens`, `visible_output_tokens`). |
+| Architecture & SDKs | `mib-memory-backend/0.2` (`attention`, `expand`, `export_state`, `restore`, `limit_tokens`, `attention_gated_observe`, bounded multi-hop read-only memory tools, `persisted_state` support); shared `CheckpointStore` + `--max-concurrency`/`--checkpoint`/`--resume`; `EpisodeRunner` class, unified `execute_plan()`, isolated `legacy/` package; Python SDK (`mib_runner.sdk` + `examples/sdk/`) & zero-dep TypeScript SDK (`sdk/typescript/`); automated EN/CN doc-sync enforcement (`tools/check-doc-sync.py`). |
+
+**Remaining empirical work (explicitly not claimed as completed):** real-LLM multi-model calibration runs (budgeted pilot + frozen candidate across frontier and mid-tier models), live external framework benchmarks (Mem0, Zep, Letta, LangMem, Anda Brain) on Track A `mib-memory-backend/0.2`, blinded independent private `surface_bank` evaluation, and live P6 production longitudinal binding tests still require configured model endpoints and authorized experiment budgets.
+
 ## Reproduction
 
 ```bash

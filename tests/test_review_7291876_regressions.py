@@ -24,7 +24,7 @@ from mib_runner.runner import run_condition
 from mib_runner.same_model_agent import SameModelAgent
 from mib_runner.server import make_http_handler, serve_stdio
 from mib_runner.transports import HttpAgentAdapter
-from paths import EXAMPLES, PROFILES, REPORT_SCHEMA_PATH, SCHEMAS
+from paths import EXAMPLES, PROFILES, REPORT_SCHEMA_PATH, SCHEMAS, TCP_BIND_AVAILABLE, TCP_BIND_REASON
 
 
 def recall_profile():
@@ -106,6 +106,7 @@ def test_invalid_persisted_state_invalidates_all_scheduled_probes(late_boundary)
     assert verify_score(report)['valid']
 
 
+@pytest.mark.skipif(not TCP_BIND_AVAILABLE, reason=TCP_BIND_REASON)
 def test_http_session_rebuild_restores_memory_through_the_host():
     restored = []
 
@@ -213,17 +214,10 @@ def test_admission_reference_is_included_in_fairness_audit(tmp_path, monkeypatch
                 with patch.object(self.model, 'identity', return_value={'client': 'test', 'model_id': 'different'}):
                     return super()._call(**kwargs)
             if fault in {'transport', 'parse'}:
-                original = self.model.complete
-                first = True
-
                 def complete(**request_kwargs):
-                    nonlocal first
-                    if first:
-                        first = False
-                        if fault == 'transport':
-                            raise ConnectionError('reference connection dropped')
-                        return ModelCompletion('invalid JSON')
-                    return original(**request_kwargs)
+                    if fault == 'transport':
+                        raise ConnectionError('reference connection dropped')
+                    return ModelCompletion('invalid JSON')
 
                 with patch.object(self.model, 'complete', side_effect=complete):
                     return super()._call(**kwargs)

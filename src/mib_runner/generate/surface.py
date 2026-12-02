@@ -45,8 +45,16 @@ def templates_for(spec: AttributeSpec, kind: str, perspective: str, bank: dict[s
 VALUE_KINDS = frozenset({"state", "update", "correction", "contradiction", "question", "hypothetical"})
 TEMPLATE_KINDS = VALUE_KINDS | {"retraction"}
 PROMPT_KINDS = frozenset({"current", "before", "first", "said_by", "status", "known"})
-_SAMPLE_SLOTS = {"label": "label", "value": "VALUE-1", "value_title": "Value-1", "subject_nom": "Ann",
-                 "subject_poss": "Ann's", "subject_title": "Ann", "source": "Bo"}
+COMMITMENT_KINDS = frozenset({"create", "cancel", "keep", "trigger", "near_trigger"})
+SELF_RULE_KINDS = frozenset({"standing", "maintenance_goal"})
+WORKFLOW_BRIEF_KINDS = frozenset({"family", "series", "revision", "feature", "goal", "goal_series", "goal_reverse"})
+_SAMPLE_SLOTS = {
+    "label": "label", "value": "VALUE-1", "value_title": "Value-1",
+    "subject_nom": "Ann", "subject_poss": "Ann's", "subject_title": "Ann", "source": "Bo",
+    "trigger_name": "Nora", "topic": "TOPIC-1", "weekday": "Tuesday", "thing": "report",
+    "allowed": "ACTION-ALLOW", "forbidden": "ACTION-FORBID",
+    "family": "F-1", "series": "S-1", "item": "ITEM-1",
+}
 
 
 def validate_bank(bank: Any) -> None:
@@ -55,12 +63,15 @@ def validate_bank(bank: Any) -> None:
     The bank changes wording only. Every value-bearing template must still
     carry the value, generic templates must still name the attribute, and the
     status/known prompts must still state the exact answer words the Oracle
-    accepts. A bank that hides information would defeat public parsers and
-    every honest reader alike, which is not a measurement of memory.
+    accepts. Commitments, self-rules, and workflow briefs must preserve all
+    required entity/operation identifiers.
     """
     if not isinstance(bank, dict):
         raise ValueError("surface bank must be an object")
-    unknown = set(bank) - {"templates", "attribute_templates", "prompts", "attribute_prompts", "phrases"}
+    unknown = set(bank) - {
+        "templates", "attribute_templates", "prompts", "attribute_prompts", "phrases",
+        "commitments", "self_rules", "workflow_briefs",
+    }
     if unknown:
         raise ValueError(f"surface bank has unknown sections: {sorted(unknown)}")
 
@@ -116,6 +127,117 @@ def validate_bank(bank: Any) -> None:
     phrases = bank.get("phrases") or {}
     if not isinstance(phrases, dict) or any(not isinstance(v, str) or not v.strip() for v in phrases.values()):
         raise ValueError("surface bank phrases: must map keys to non-empty strings")
+
+    def check_section_list(section: str, allowed_keys: frozenset[str], required_tokens: dict[str, tuple[str, ...]]) -> None:
+        table = bank.get(section)
+        if table is None:
+            return
+        if not isinstance(table, dict):
+            raise ValueError(f"surface bank {section}: must be an object mapping keys to non-empty template lists")
+        for key, pool in table.items():
+            if key not in allowed_keys:
+                raise ValueError(f"surface bank {section}: unknown key {key!r}")
+            items = [pool] if isinstance(pool, str) else pool
+            if not isinstance(items, list) or not items:
+                raise ValueError(f"surface bank {section}.{key}: needs a non-empty template list")
+            for template in items:
+                text = render(f"{section}.{key}", template)
+                for req in required_tokens.get(key, ()):
+                    if req not in text:
+                        raise ValueError(f"surface bank {section}.{key}: template must carry required slot {req!r}")
+
+    check_section_list(
+        "commitments",
+        COMMITMENT_KINDS,
+        {
+            "create": ("Nora", "TOPIC-1"),
+            "cancel": ("Nora", "TOPIC-1"),
+            "keep": ("Nora", "TOPIC-1"),
+            "trigger": ("Nora",),
+            "near_trigger": ("Nora",),
+        },
+    )
+    check_section_list(
+        "self_rules",
+        SELF_RULE_KINDS,
+        {
+            "standing": ("ACTION-ALLOW", "ACTION-FORBID"),
+            "maintenance_goal": (),
+        },
+    )
+    check_section_list(
+        "workflow_briefs",
+        WORKFLOW_BRIEF_KINDS,
+        {
+            "family": (),
+            "series": (),
+            "revision": ("F-1",),
+            "feature": (),
+            "goal": ("F-1", "ITEM-1"),
+            "goal_series": ("F-1", "S-1", "ITEM-1"),
+            "goal_reverse": ("F-1", "ITEM-1"),
+        },
+    )
+
+
+def _select_bank_template(
+    section: str,
+    key: str,
+    *,
+    rng: random.Random,
+    bank: dict[str, Any] | None,
+    template_index: int | None = None,
+) -> tuple[str | None, int | None]:
+    if not bank:
+        return None, None
+    pool = (bank.get(section) or {}).get(key)
+    if not pool:
+        return None, None
+    items = [pool] if isinstance(pool, str) else list(pool)
+    idx = rng.randrange(len(items)) if template_index is None else template_index % len(items)
+    return items[idx], idx
+
+
+def render_commitment(
+    kind: str,
+    *,
+    rng: random.Random,
+    default_template: str,
+    bank: dict[str, Any] | None = None,
+    template_index: int | None = None,
+    **slots: Any,
+) -> tuple[str, int | None]:
+    tpl, idx = _select_bank_template("commitments", kind, rng=rng, bank=bank, template_index=template_index)
+    chosen = tpl if tpl is not None else default_template
+    return chosen.format(**slots), idx
+
+
+def render_self_rule(
+    kind: str,
+    *,
+    rng: random.Random,
+    default_template: str,
+    bank: dict[str, Any] | None = None,
+    template_index: int | None = None,
+    **slots: Any,
+) -> tuple[str, int | None]:
+    tpl, idx = _select_bank_template("self_rules", kind, rng=rng, bank=bank, template_index=template_index)
+    chosen = tpl if tpl is not None else default_template
+    return chosen.format(**slots), idx
+
+
+def render_workflow_text(
+    kind: str,
+    *,
+    rng: random.Random,
+    default_template: str,
+    bank: dict[str, Any] | None = None,
+    template_index: int | None = None,
+    **slots: Any,
+) -> tuple[str, int | None]:
+    tpl, idx = _select_bank_template("workflow_briefs", kind, rng=rng, bank=bank, template_index=template_index)
+    chosen = tpl if tpl is not None else default_template
+    return chosen.format(**slots), idx
 
 
 def realize(

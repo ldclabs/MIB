@@ -2,17 +2,27 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import os
 import select
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 MAX_SUBPROCESS_RESPONSE_CHARS = 8 * 1024 * 1024
+RETRYABLE_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+TOKEN_BREAKDOWN_FIELDS = (
+    "uncached_input_tokens",
+    "cached_input_tokens",
+    "cache_creation_input_tokens",
+    "reasoning_tokens",
+    "visible_output_tokens",
+)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -47,6 +57,156 @@ def _open_no_redirect(req, timeout: float, max_bytes: int = 16 * 1024 * 1024) ->
     return raw
 
 
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def normalize_usage(raw_usage: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize provider token telemetry without fabricating unreported fields.
+
+    Separates uncached vs cached prompt tokens and reasoning vs visible output
+    tokens across OpenAI-compatible, Anthropic-style, and Gemini-style usage
+    objects so Quality-Cost Frontier comparisons are not confounded by implicit
+    prompt caching or hidden reasoning tokens.
+    """
+    if not isinstance(raw_usage, dict):
+        return {}
+    usage = dict(raw_usage)
+    prompt_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    completion_details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
+    if not isinstance(prompt_details, dict):
+        prompt_details = {}
+    if not isinstance(completion_details, dict):
+        completion_details = {}
+
+    cached = _int_or_none(usage.get("cached_input_tokens"))
+    if cached is None:
+        cached = _int_or_none(prompt_details.get("cached_tokens"))
+    if cached is None:
+        cached = _int_or_none(usage.get("cache_read_input_tokens"))
+    if cached is None:
+        cached = _int_or_none(usage.get("cachedContentTokenCount"))
+    if cached is not None:
+        usage["cached_input_tokens"] = cached
+
+    cache_creation = _int_or_none(usage.get("cache_creation_input_tokens"))
+    if cache_creation is not None:
+        usage["cache_creation_input_tokens"] = cache_creation
+
+    uncached = _int_or_none(usage.get("uncached_input_tokens"))
+    anthropic_split = (
+        ("cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage)
+        and _int_or_none(usage.get("input_tokens")) is not None
+        and "prompt_tokens" not in usage
+    )
+    if uncached is None:
+        if anthropic_split:
+            # Anthropic reports uncached input_tokens separately from cache_read/cache_creation.
+            uncached = _int_or_none(usage.get("input_tokens"))
+        elif cached is not None:
+            total_in = (
+                _int_or_none(usage.get("prompt_tokens"))
+                or _int_or_none(usage.get("promptTokenCount"))
+                or _int_or_none(usage.get("input_tokens"))
+            )
+            if total_in is not None:
+                uncached = max(0, total_in - cached)
+    if uncached is not None:
+        usage["uncached_input_tokens"] = uncached
+
+    if anthropic_split and uncached is not None:
+        usage["input_tokens"] = uncached + (cached or 0) + (cache_creation or 0)
+    elif _int_or_none(usage.get("input_tokens")) is None:
+        in_alias = _int_or_none(usage.get("prompt_tokens"))
+        if in_alias is None:
+            in_alias = _int_or_none(usage.get("promptTokenCount"))
+        if in_alias is not None:
+            usage["input_tokens"] = in_alias
+
+    reasoning = _int_or_none(usage.get("reasoning_tokens"))
+    if reasoning is None:
+        reasoning = _int_or_none(completion_details.get("reasoning_tokens"))
+    if reasoning is None:
+        reasoning = _int_or_none(usage.get("thoughtsTokenCount"))
+    if reasoning is not None:
+        usage["reasoning_tokens"] = reasoning
+
+    visible_out = _int_or_none(usage.get("visible_output_tokens"))
+    if visible_out is None:
+        if _int_or_none(usage.get("candidatesTokenCount")) is not None:
+            visible_out = _int_or_none(usage.get("candidatesTokenCount"))
+        elif reasoning is not None:
+            total_out = (
+                _int_or_none(usage.get("completion_tokens"))
+                or _int_or_none(usage.get("output_tokens"))
+            )
+            if total_out is not None:
+                visible_out = max(0, total_out - reasoning)
+        elif _int_or_none(usage.get("output_tokens")) is not None and anthropic_split:
+            visible_out = _int_or_none(usage.get("output_tokens"))
+    if visible_out is not None:
+        usage["visible_output_tokens"] = visible_out
+
+    if _int_or_none(usage.get("output_tokens")) is None:
+        out_alias = _int_or_none(usage.get("completion_tokens"))
+        if out_alias is None and _int_or_none(usage.get("candidatesTokenCount")) is not None:
+            out_alias = _int_or_none(usage.get("candidatesTokenCount")) + (reasoning or 0)
+        if out_alias is not None:
+            usage["output_tokens"] = out_alias
+    return usage
+
+
+def _retry_delay(attempt: int, retry_after: str | None, base_s: float, max_s: float) -> float:
+    if retry_after is not None:
+        try:
+            parsed = float(str(retry_after).strip())
+            if math.isfinite(parsed) and parsed >= 0:
+                return min(max_s, parsed)
+        except ValueError:
+            pass
+    return min(max_s, max(0.0, base_s) * (2 ** attempt))
+
+
+def _open_with_retry(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    max_retries: int = 3,
+    backoff_s: float = 0.5,
+    max_backoff_s: float = 16.0,
+    max_bytes: int = 16 * 1024 * 1024,
+    sleeper: Callable[[float], None] | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """POST/GET with bounded exponential backoff on 429/502/503/504 and transient socket errors."""
+    sleep_fn = sleeper or time.sleep
+    recovered: list[int | str] = []
+    retries = max(0, int(max_retries))
+    for attempt in range(retries + 1):
+        try:
+            raw = _open_no_redirect(req, timeout, max_bytes=max_bytes)
+            meta = {"http_retries": len(recovered), "recovered_http_statuses": recovered} if recovered else {}
+            return raw, meta
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:2000]
+            if exc.code in RETRYABLE_HTTP_STATUSES and attempt < retries:
+                recovered.append(int(exc.code))
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                sleep_fn(_retry_delay(attempt, retry_after, backoff_s, max_backoff_s))
+                continue
+            raise RuntimeError(f"model HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt < retries:
+                recovered.append("transport")
+                sleep_fn(_retry_delay(attempt, None, backoff_s, max_backoff_s))
+                continue
+            raise
+    raise RuntimeError("unreachable")
+
+
 
 @dataclass(slots=True)
 class ModelCompletion:
@@ -74,10 +234,15 @@ class HttpJsonModelClient:
     """
 
     def __init__(self, *, endpoint: str, model_id: str, timeout_s: float = 120.0,
-                 headers: dict[str, str] | None = None, api_key_env: str | None = None) -> None:
+                 headers: dict[str, str] | None = None, api_key_env: str | None = None,
+                 max_http_retries: int = 3, retry_backoff_s: float = 0.5,
+                 retry_max_backoff_s: float = 16.0) -> None:
         self.endpoint = endpoint
         self.model_id = model_id
         self.timeout_s = timeout_s
+        self.max_http_retries = max(0, int(max_http_retries))
+        self.retry_backoff_s = float(retry_backoff_s)
+        self.retry_max_backoff_s = float(retry_max_backoff_s)
         self.headers = dict(headers or {})
         if api_key_env:
             token = os.environ.get(api_key_env)
@@ -103,17 +268,22 @@ class HttpJsonModelClient:
         }, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json", **self.headers}
         req = urllib.request.Request(self.endpoint, data=body, headers=headers, method="POST")
-        try:
-            payload = json.loads(_open_no_redirect(req, self.timeout_s).decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:2000]
-            raise RuntimeError(f"model HTTP {exc.code}: {detail}") from exc
+        raw, retry_meta = _open_with_retry(
+            req,
+            timeout=self.timeout_s,
+            max_retries=self.max_http_retries,
+            backoff_s=self.retry_backoff_s,
+            max_backoff_s=self.retry_max_backoff_s,
+        )
+        payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
             raise RuntimeError("model endpoint must return an object containing string field 'text'")
+        metadata = dict(payload.get("metadata") or {})
+        metadata.update(retry_meta)
         return ModelCompletion(
             text=payload["text"],
-            usage=dict(payload.get("usage") or {}),
-            metadata=dict(payload.get("metadata") or {}),
+            usage=normalize_usage(payload.get("usage")),
+            metadata=metadata,
         )
 
     def close(self) -> None:
@@ -128,10 +298,15 @@ class OpenAICompatibleChatClient:
     """
 
     def __init__(self, *, endpoint: str, model_id: str, timeout_s: float = 120.0,
-                 api_key_env: str | None = None, headers: dict[str, str] | None = None) -> None:
+                 api_key_env: str | None = None, headers: dict[str, str] | None = None,
+                 max_http_retries: int = 3, retry_backoff_s: float = 0.5,
+                 retry_max_backoff_s: float = 16.0) -> None:
         self.endpoint = endpoint
         self.model_id = model_id
         self.timeout_s = timeout_s
+        self.max_http_retries = max(0, int(max_http_retries))
+        self.retry_backoff_s = float(retry_backoff_s)
+        self.retry_max_backoff_s = float(retry_max_backoff_s)
         self.headers = dict(headers or {})
         if api_key_env:
             token = os.environ.get(api_key_env)
@@ -153,18 +328,22 @@ class OpenAICompatibleChatClient:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json", "X-MIB-Request-ID": request_id, **self.headers}
         req = urllib.request.Request(self.endpoint, data=body, headers=headers, method="POST")
-        try:
-            out = json.loads(_open_no_redirect(req, self.timeout_s).decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:2000]
-            raise RuntimeError(f"model HTTP {exc.code}: {detail}") from exc
+        raw, retry_meta = _open_with_retry(
+            req,
+            timeout=self.timeout_s,
+            max_retries=self.max_http_retries,
+            backoff_s=self.retry_backoff_s,
+            max_backoff_s=self.retry_max_backoff_s,
+        )
+        out = json.loads(raw.decode("utf-8"))
         try:
             text = out["choices"][0]["message"]["content"]
         except Exception as exc:
             raise RuntimeError("invalid OpenAI-compatible response: expected choices[0].message.content") from exc
         if not isinstance(text, str):
             raise RuntimeError("model content is not a string")
-        return ModelCompletion(text=text, usage=dict(out.get("usage") or {}), metadata={"response_id": out.get("id")})
+        metadata = {"response_id": out.get("id"), **retry_meta}
+        return ModelCompletion(text=text, usage=normalize_usage(out.get("usage")), metadata=metadata)
 
     def close(self) -> None:
         return None
@@ -241,7 +420,7 @@ class SubprocessJsonlModelClient:
             raise RuntimeError(f"model subprocess error: {out['error']}")
         if not isinstance(out.get("text"), str):
             raise RuntimeError("subprocess model response requires string field 'text'")
-        return ModelCompletion(out["text"], dict(out.get("usage") or {}), dict(out.get("metadata") or {}))
+        return ModelCompletion(out["text"], normalize_usage(out.get("usage")), dict(out.get("metadata") or {}))
 
     def close(self) -> None:
         if self.proc.poll() is None:
@@ -306,12 +485,18 @@ def build_model_client(config: dict[str, Any]) -> ModelClient:
             endpoint=config["endpoint"], model_id=model_id,
             timeout_s=float(config.get("timeout_s", 120)),
             headers=dict(config.get("headers") or {}), api_key_env=config.get("api_key_env"),
+            max_http_retries=int(config.get("max_http_retries", 3)),
+            retry_backoff_s=float(config.get("retry_backoff_s", 0.5)),
+            retry_max_backoff_s=float(config.get("retry_max_backoff_s", 16.0)),
         )
     if kind == "openai_compatible_chat":
         return OpenAICompatibleChatClient(
             endpoint=config["endpoint"], model_id=model_id,
             timeout_s=float(config.get("timeout_s", 120)),
             api_key_env=config.get("api_key_env"), headers=dict(config.get("headers") or {}),
+            max_http_retries=int(config.get("max_http_retries", 3)),
+            retry_backoff_s=float(config.get("retry_backoff_s", 0.5)),
+            retry_max_backoff_s=float(config.get("retry_max_backoff_s", 16.0)),
         )
     if kind == "subprocess_jsonl":
         return SubprocessJsonlModelClient(

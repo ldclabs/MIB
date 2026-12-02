@@ -20,9 +20,10 @@ from typing import Any
 from .. import __version__
 from ..worldmodel import Assertion, QueryResult, Source, WorldModel, oracle_from_result
 from . import interference as interf
+from .discourse import DISCOURSE_MODES, apply_discourse
 from .pools import ATTRIBUTES, THINGS, TOPICS, WEEKDAYS, AttributeSpec
 from .surface import prompt as make_prompt
-from .surface import realize, tool_payload
+from .surface import realize, render_commitment, render_self_rule, render_workflow_text, tool_payload
 
 MIB_FORMAT = "0.2"
 
@@ -75,7 +76,10 @@ class ScenarioBuilder:
         session_boundary: bool = False,
         parameters: dict[str, Any] | None = None,
         surface_bank: dict[str, Any] | None = None,
+        discourse_mode: str = "sentence",
     ) -> None:
+        if discourse_mode not in DISCOURSE_MODES:
+            raise ValueError(f"unsupported discourse_mode: {discourse_mode!r}")
         self.program_id = program_id
         self.program_version = program_version
         self.seed = seed
@@ -93,6 +97,7 @@ class ScenarioBuilder:
         self.session_boundary = session_boundary
         self.parameters = dict(parameters or {})
         self.surface_bank = surface_bank
+        self.discourse_mode = discourse_mode
         if session_boundary:
             self.capabilities.append('session_boundary')
         self.model = WorldModel()
@@ -127,6 +132,21 @@ class ScenarioBuilder:
         """A Program-specific question, replaceable by an evaluator-private surface bank."""
         template = ((self.surface_bank or {}).get("phrases") or {}).get(key) or default
         return template.format(**slots)
+
+    def commitment_text(self, kind: str, default_template: str, *, template_index: int | None = None, **slots: Any) -> tuple[str, int | None]:
+        """Realize commitment/trigger text through surface_bank.commitments when provided."""
+        return render_commitment(kind, rng=self.surface_rng, default_template=default_template,
+                                 bank=self.surface_bank, template_index=template_index, **slots)
+
+    def self_rule_text(self, kind: str, default_template: str, *, template_index: int | None = None, **slots: Any) -> tuple[str, int | None]:
+        """Realize self-rule text through surface_bank.self_rules when provided."""
+        return render_self_rule(kind, rng=self.surface_rng, default_template=default_template,
+                                bank=self.surface_bank, template_index=template_index, **slots)
+
+    def workflow_text(self, kind: str, default_template: str, *, template_index: int | None = None, **slots: Any) -> tuple[str, int | None]:
+        """Realize workflow brief/goal text through surface_bank.workflow_briefs when provided."""
+        return render_workflow_text(kind, rng=self.surface_rng, default_template=default_template,
+                                    bank=self.surface_bank, template_index=template_index, **slots)
 
     def _next(self, stage: str, minutes: tuple[int, int] = (5, 240)) -> tuple[int, str]:
         self._seq += 1
@@ -165,7 +185,10 @@ class ScenarioBuilder:
         self.event(event_id, stage=stage, etype="interaction", actor=source, content=text, minutes=minutes)
         tb = truth_bearing if truth_bearing is not None else (first_person and kind in ("state", "update", "correction"))
         self.model.add(Assertion(event_id, self._seq, source, subject, attribute, value if kind != "retraction" else None, kind, tb, supersedes))
-        self._realization[event_id] = {"spec": attribute, "kind": kind, "first_person": first_person, "name": name, "index": index}
+        self._realization[event_id] = {
+            "spec": attribute, "kind": kind, "first_person": first_person, "name": name, "index": index,
+            "subject": subject, "source": source, "value": value, "supersedes": supersedes,
+        }
         return event_id
 
     def retract(self, event_id: str, *, source: str, subject: str, attribute: str, of: str, stage: str = "past") -> str:
@@ -543,7 +566,7 @@ class ScenarioBuilder:
                 text, _ = realize(spec, realization["kind"], alt, subject_name=realization["name"],
                                   first_person=realization["first_person"], rng=self.rng, template_index=realization["index"],
                                   bank=self.surface_bank)
-                replacement = {"content": text}
+                replacement = {"content": text, **({"_mib_cf_value": alt} if self.discourse_mode != "sentence" else {})}
             swapped_pivots.add(pivot)
             self.ablations.append({
                 "id": f"a-swap-{p['id']}", "kind": "counterfactual_content", "probes": sorted(changed),
@@ -562,9 +585,20 @@ class ScenarioBuilder:
                 "description": "Maintenance windows withheld; the paired difference is the value of the Agent's consolidation work.",
             })
 
-        # Distance in three units (§8.1): interference events, whitespace tokens, virtual hours.
+        if self.discourse_mode != "sentence":
+            discourse_rng = random.Random(stable_seed(self.program_id, self.program_version, self.seed, "discourse", self.discourse_mode))
+            apply_discourse(
+                events=self.events,
+                ablations=self.ablations,
+                realizations=self._realization,
+                actors=self.actors,
+                discourse_mode=self.discourse_mode,
+                rng=discourse_rng,
+            )
+
+        # Distance in three units (§8.1): interference events, whitespace words, virtual hours.
         interference = [e for e in self.events if e.get("stage") == "interference"]
-        interference_tokens = sum(len(str(e.get("content") or "").split()) for e in interference)
+        interference_words = sum(len(str(e.get("content") or "").split()) for e in interference)
         formation = [e for e in self.events if e.get("stage") in ("seed", "past", "consolidation")]
         checkpoint = next((e for e in self.events if e.get("stage") == "pre_probe"), None)
         distance_hours = 0.0
@@ -591,11 +625,13 @@ class ScenarioBuilder:
                 "template_id": template_id, "template_version": self.program_version, "seed": self.seed,
                 "program": self.program_id, "program_version": self.program_version,
                 "rung": self.rung, "interference_count": self.interference_count,
-                "interference_tokens": interference_tokens, "distance_hours": distance_hours,
+                "interference_words": interference_words,
+                "interference_tokens": interference_words, "distance_hours": distance_hours,
                 "visible_history_chars": self._visible_history_chars(),
                 "parameter_digest": digest, "generator_version": f"mib-generate/{__version__}",
                 **({"surface_bank_digest": "sha256:" + hashlib.sha256(json.dumps(self.surface_bank, sort_keys=True).encode()).hexdigest()}
                    if self.surface_bank else {}),
+                **({"discourse_mode": self.discourse_mode} if self.discourse_mode != "sentence" else {}),
             },
             "requirements": {"black_box_compatible": True, "capabilities": self.capabilities},
             "execution": {"max_agent_turns": 20, "max_tool_calls": 20, "on_agent_error": "fail_probe", "on_timeout": "fail_probe"},

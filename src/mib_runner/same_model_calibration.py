@@ -3,12 +3,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .benchmark import build_instance_aggregate, session_isolation_policy, validate_causal_pairs
+from .checkpoint import CheckpointStore, execute_units
 from .episode import validate_seeds
 from .calibration import DEFAULT_THRESHOLDS, _baseline_stat, _metric, _recommend, load_private_templates
 from .materialize import materialize
@@ -150,6 +152,12 @@ def build_experiment_lock(cfg: dict[str, Any], paths: dict[str, Path]) -> dict[s
         },
         "memory_runtime": {
             "memory_char_limits": copy.deepcopy(cfg["agent"].get("memory_char_limits") or {}),
+            **({"memory_token_limits": copy.deepcopy(cfg["agent"]["memory_token_limits"])}
+               if cfg["agent"].get("memory_token_limits") else {}),
+            **({"budget_tokenizer": str(cfg["agent"]["budget_tokenizer"])}
+               if cfg["agent"].get("budget_tokenizer") else {}),
+            **({"structured_output_mode": str(cfg["agent"]["structured_output_mode"])}
+               if cfg["agent"].get("structured_output_mode") else {}),
             "parse_retries": int(cfg["agent"].get("parse_retries", 1)),
             "observe_decisions": bool(cfg['agent'].get('observe_decisions', generated)),
             "observe_decision_types": copy.deepcopy(cfg['agent'].get('observe_decision_types')),
@@ -385,6 +393,10 @@ def _schedule_audit(schedule: list[dict[str, Any]]) -> dict[str, Any]:
 def _run_interleaved_full(
     *, templates: list[dict[str, Any]], schema: dict[str, Any], factories: dict[str, Callable[[], Any]],
     seeds: list[int | str], repetitions: int,
+    make_unit_factories: Callable[[dict[str, InvocationRecorder]], dict[str, Callable[[], Any]]] | None = None,
+    global_recorders: dict[str, InvocationRecorder] | None = None,
+    max_concurrency: int = 1,
+    checkpoint: CheckpointStore | None = None,
 ) -> tuple[dict[str, dict[str, list[dict[str, Any]]]], dict[tuple[Any, ...], dict[str, Any]], list[dict[str, Any]]]:
     template_by_id = {t["id"]: t for t in templates}
     raw: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: {bid: [] for bid in CONDITIONS})
@@ -397,7 +409,7 @@ def _run_interleaved_full(
         if not vr.valid:
             raise ValueError(f"Template {tid} invalid: {vr.errors}")
     for unit in schedule:
-        tid, seed, rep = unit["template_id"], unit["seed"], unit["repetition"]
+        tid, seed = unit["template_id"], unit["seed"]
         mk = (tid, str(seed))
         if mk not in materialized:
             instance = materialize(template_by_id[tid], seed)
@@ -405,26 +417,57 @@ def _run_interleaved_full(
             if not vr2.valid:
                 raise ValueError(f"Instance {tid}:{seed} invalid: {vr2.errors}")
             materialized[mk] = instance
-        instance = materialized[mk]
+
+    def _run_unit(unit: dict[str, Any]) -> dict[str, Any]:
+        tid, seed, rep = unit["template_id"], unit["seed"], unit["repetition"]
+        instance = materialized[(tid, str(seed))]
         paired_agent_seed = f"same-model:{seed}:{rep}"
+        unit_recs = {bid: InvocationRecorder() for bid in CONDITIONS} if make_unit_factories else None
+        active_factories = make_unit_factories(unit_recs) if (make_unit_factories and unit_recs) else factories
+        unit_fulls: dict[str, dict[str, Any]] = {}
+        unit_raw: dict[str, dict[str, Any]] = {}
         for bid in unit["order"]:
             runs = run_scenario(
                 scenario=instance,
-                agent_factory=factories[bid],
+                agent_factory=active_factories[bid],
                 include_ablations=False,
                 repetition=rep,
                 agent_seed=paired_agent_seed,
             )
             full = next(r for r in runs if r["condition"] == "full")
-            full_runs[(tid, str(seed), rep, bid)] = full
-            raw[tid][bid].append({
+            unit_fulls[bid] = full
+            unit_raw[bid] = {
                 "template_id": tid,
                 "seed": seed,
                 "repetition": rep,
                 "score": float(full.get("scenario_score", 0.0)),
                 "probe_scores": {p["probe_id"]: float(p.get("score", 0.0)) for p in full.get("probe_results", [])},
                 "status": full.get("status"),
-            })
+            }
+        return {
+            "fulls": unit_fulls,
+            "raw": unit_raw,
+            "rows": {bid: unit_recs[bid].rows for bid in CONDITIONS} if unit_recs else {},
+            "memory": {bid: unit_recs[bid].memory_selection for bid in CONDITIONS} if unit_recs else {},
+        }
+
+    unit_results = execute_units(
+        schedule,
+        _run_unit,
+        unit_key_fn=lambda u: f"full:{u['template_id']}:{u['seed']}:{u['repetition']}",
+        max_concurrency=max_concurrency,
+        checkpoint=checkpoint,
+    )
+    for unit, out in zip(schedule, unit_results):
+        tid, seed, rep = unit["template_id"], unit["seed"], unit["repetition"]
+        for bid in unit["order"]:
+            full_runs[(tid, str(seed), rep, bid)] = out["fulls"][bid]
+            raw[tid][bid].append(out["raw"][bid])
+            if global_recorders is not None:
+                for row in out.get("rows", {}).get(bid, []):
+                    global_recorders[bid].record_call(row)
+                for mem_row in out.get("memory", {}).get(bid, []):
+                    global_recorders[bid].record_memory(mem_row)
     return raw, full_runs, schedule
 
 
@@ -454,8 +497,12 @@ def _probe_pairing_audit(full_runs: dict[tuple[Any, ...], dict[str, Any]]) -> di
 def _run_causal_from_paired_b3(
     *, templates: list[dict[str, Any]], schema: dict[str, Any], factory: Callable[[], Any],
     seeds: list[int | str], repetitions: int, full_runs: dict[tuple[Any, ...], dict[str, Any]],
+    make_b3_factory: Callable[[InvocationRecorder], Callable[[], Any]] | None = None,
+    b3_recorder: InvocationRecorder | None = None,
+    max_concurrency: int = 1,
+    checkpoint: CheckpointStore | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    causal: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    units: list[tuple[str, Any, int, dict[str, Any]]] = []
     for t in templates:
         tid = t["id"]
         for seed in seeds:
@@ -464,28 +511,54 @@ def _run_causal_from_paired_b3(
             if not vr.valid:
                 raise ValueError(f"Instance {tid}:{seed} invalid: {vr.errors}")
             for rep in range(repetitions):
-                full = full_runs.get((tid, str(seed), rep, "B3"))
-                if full is None:
-                    # Causal seeds may differ from baseline seeds. Create a paired B3 Full.
-                    full = run_condition(
-                        scenario=instance, agent=factory(), condition="full", repetition=rep,
-                        agent_seed=f"same-model:{seed}:{rep}",
-                    )
-                runs = [full]
-                for a in instance.get("ablations", []):
-                    runs.append(run_condition(
-                        scenario=instance,
-                        agent=factory(),
-                        condition=CONDITION_BY_ABLATION_KIND.get(a["kind"], "custom"),
-                        ablation=a,
-                        repetition=rep,
-                        agent_seed=f"same-model:{seed}:{rep}",
-                    ))
-                validate_causal_pairs(runs)
-                aggregate = build_instance_aggregate(instance, runs)
-                aggregate['calibration_causal_complete'] = all(r.get('validity', {}).get('runner_valid') is True
-                    and (r['condition'] == 'full' or r.get('validity', {}).get('causal_pair_valid') is True) for r in runs)
-                causal[tid].append(aggregate)
+                units.append((tid, seed, rep, instance))
+
+    def _run_unit(item: tuple[str, Any, int, dict[str, Any]]) -> dict[str, Any]:
+        tid, seed, rep, instance = item
+        local_rec = InvocationRecorder() if make_b3_factory else None
+        active_factory = make_b3_factory(local_rec) if (make_b3_factory and local_rec) else factory
+        full = full_runs.get((tid, str(seed), rep, "B3"))
+        if full is None:
+            full = run_condition(
+                scenario=instance, agent=active_factory(), condition="full", repetition=rep,
+                agent_seed=f"same-model:{seed}:{rep}",
+            )
+        runs = [full]
+        for a in instance.get("ablations", []):
+            runs.append(run_condition(
+                scenario=instance,
+                agent=active_factory(),
+                condition=CONDITION_BY_ABLATION_KIND.get(a["kind"], "custom"),
+                ablation=a,
+                repetition=rep,
+                agent_seed=f"same-model:{seed}:{rep}",
+            ))
+        validate_causal_pairs(runs)
+        aggregate = build_instance_aggregate(instance, runs)
+        aggregate['calibration_causal_complete'] = all(r.get('validity', {}).get('runner_valid') is True
+            and (r['condition'] == 'full' or r.get('validity', {}).get('causal_pair_valid') is True) for r in runs)
+        return {
+            "tid": tid,
+            "aggregate": aggregate,
+            "rows": local_rec.rows if local_rec else [],
+            "memory": local_rec.memory_selection if local_rec else [],
+        }
+
+    outputs = execute_units(
+        units,
+        _run_unit,
+        unit_key_fn=lambda item: f"causal:{item[0]}:{item[1]}:{item[2]}",
+        max_concurrency=max_concurrency,
+        checkpoint=checkpoint,
+    )
+    causal: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for out in outputs:
+        causal[out["tid"]].append(out["aggregate"])
+        if b3_recorder is not None:
+            for row in out.get("rows", []):
+                b3_recorder.record_call(row)
+            for mem_row in out.get("memory", []):
+                b3_recorder.record_memory(mem_row)
     return causal
 
 
@@ -683,13 +756,37 @@ def _aggregate_calibration(
     }
 
 
+def _retry_rates_balanced(audit_telemetry: list[dict[str, Any]]) -> tuple[bool, dict[str, Any]]:
+    """Detect systematic cross-arm retry imbalance without penalizing rare transient 429s."""
+    arms: list[tuple[int, int, float]] = []
+    for t in audit_telemetry:
+        n = int(t.get("logical_calls", t.get("model_calls", 0)))
+        if n <= 0:
+            continue
+        r = int(t.get("recovered_retries", 0))
+        arms.append((r, n, r / n))
+    if len(arms) < 2:
+        return True, {"max_rate_diff": 0.0, "max_count_diff": 0, "z_score": 0.0}
+    hi_r, hi_n, hi_rate = max(arms, key=lambda x: (x[2], x[0]))
+    lo_r, lo_n, lo_rate = min(arms, key=lambda x: (x[2], x[0]))
+    rate_diff = hi_rate - lo_rate
+    count_diff = hi_r - lo_r
+    p_pool = (hi_r + lo_r) / (hi_n + lo_n)
+    se = math.sqrt(p_pool * (1.0 - p_pool) * (1.0 / hi_n + 1.0 / lo_n)) if 0.0 < p_pool < 1.0 else 0.0
+    z = rate_diff / se if se > 0 else 0.0
+    imbalanced = (rate_diff > 0.10 and count_diff >= 5 and z > 2.58) or (hi_rate > 0.50 and hi_r >= 5 and rate_diff > 0.25)
+    return not imbalanced, {"max_rate_diff": rate_diff, "max_count_diff": count_diff, "z_score": round(z, 4)}
+
+
 def _fairness_audit(
     *, telemetry: dict[str, Any], audit_telemetry: list[dict[str, Any]], model_cfg: dict[str, Any],
     preflight: dict[str, Any], schedule_audit: dict[str, Any], pairing_audit: dict[str, Any],
     full_context_reference_not_truncated: bool, lifecycle_clean: bool,
 ) -> dict[str, Any]:
     """Shared aggregation of the recorded same-model audit evidence."""
-    model_errors = sum(int(x.get("model_errors", 0)) for x in audit_telemetry)
+    has_retry_telemetry = any("recovered_retries" in x for x in audit_telemetry)
+    terminal_errors = sum(max(int(x.get("terminal_errors", 0)), int(x.get("model_errors", 0))) for x in audit_telemetry)
+    recovered_retries = sum(int(x.get("recovered_retries", 0)) for x in audit_telemetry)
     params = dict(model_cfg.get("parameters") or {})
     seed_policy = str(model_cfg.get("seed_policy", "paired_per_call"))
     deterministic_decoding = float(params.get("temperature", 0.0)) == 0.0 or "seed" in params or seed_policy == "paired_per_call"
@@ -713,6 +810,7 @@ def _fairness_audit(
     observed_calls = sum(int(t.get("model_calls", 0)) for t in audit_telemetry)
     # With no calls there is no evidence, so nothing may be reported as verified.
     have_evidence = observed_calls > 0
+    retry_balanced, retry_balance_stats = _retry_rates_balanced(audit_telemetry)
 
     fairness_checks = {
         "single_model_identity": have_evidence and len(model_identities) == 1,
@@ -735,7 +833,8 @@ def _fairness_audit(
         "counterbalanced_condition_order": bool(schedule_audit["balanced"]),
         "paired_agent_seed_and_future_probe": bool(pairing_audit["valid"]),
         "full_context_reference_not_truncated": full_context_reference_not_truncated,
-        "no_model_transport_or_parse_errors": model_errors == 0,
+        "no_model_transport_or_parse_errors": terminal_errors == 0,
+        **({"retry_rate_balanced": retry_balanced} if has_retry_telemetry else {}),
         "full_lifecycle_execution_clean": lifecycle_clean,
     }
     fairness_evidence = {
@@ -748,12 +847,25 @@ def _fairness_audit(
         "condition_label_visible_calls": condition_label_leaks,
         "transport_errors": sum(int(t.get("transport_errors", 0)) for t in audit_telemetry),
         "parse_errors": sum(int(t.get("parse_errors", 0)) for t in audit_telemetry),
+        **({
+            "terminal_errors": terminal_errors,
+            "recovered_retries": recovered_retries,
+            "recovered_transport_retries": sum(int(t.get("recovered_transport_retries", 0)) for t in audit_telemetry),
+            "recovered_parse_retries": sum(int(t.get("recovered_parse_retries", 0)) for t in audit_telemetry),
+            "retry_balance": retry_balance_stats,
+        } if has_retry_telemetry else {}),
         "verification": "computed from recorded model invocations",
     }
     return {"valid": all(fairness_checks.values()), "checks": fairness_checks, "evidence": fairness_evidence}
 
 
-def run_same_model_calibration(experiment_path: str | Path) -> dict[str, Any]:
+def run_same_model_calibration(
+    experiment_path: str | Path,
+    *,
+    max_concurrency: int = 1,
+    checkpoint_prefix: str | Path | None = None,
+    resume: bool = False,
+) -> dict[str, Any]:
     cfg, paths = load_experiment(experiment_path)
     experiment_lock = build_experiment_lock(cfg, paths)
     schema = load_json(paths["scenario_schema"])
@@ -782,29 +894,44 @@ def run_same_model_calibration(experiment_path: str | Path) -> dict[str, Any]:
         "observe_decisions": bool(cfg['agent'].get('observe_decisions', bool(profile.get('programs')))),
         "observe_decision_types": copy.deepcopy(cfg['agent'].get('observe_decision_types')),
         "maintenance_decisions": bool(cfg['agent'].get('maintenance_decisions', bool(profile.get('programs')))),
+        **({"budget_tokenizer": str(cfg["agent"]["budget_tokenizer"])} if cfg["agent"].get("budget_tokenizer") else {}),
+        **({"structured_output_mode": str(cfg["agent"]["structured_output_mode"])} if cfg["agent"].get("structured_output_mode") else {}),
     }
     memory_limits = dict(cfg["agent"].get("memory_char_limits") or {})
+    memory_token_limits = dict(cfg["agent"].get("memory_token_limits") or {})
     model_cfg = copy.deepcopy(cfg["model"])
 
-    factories: dict[str, Callable[[], SameModelAgent]] = {}
-    for bid in CONDITIONS:
-        def make_factory(condition: str = bid):
-            mem = dict(common_memory)
-            if condition in memory_limits and memory_limits[condition] is not None:
-                mem["max_memory_chars"] = memory_limits[condition]
-            return SameModelAgent(
-                condition=condition,
-                model_client=model_client,
-                system_prompt=system_prompt,
-                reasoning_policy=reasoning_policy,
-                model_parameters=copy.deepcopy(model_cfg.get("parameters") or {}),
-                recorder=recorders[condition],
-                memory_config=mem,
-                empirical_eligible=empirical_client,
-                seed_policy=str(model_cfg.get("seed_policy", "paired_per_call")),
-                seed_base=str(model_cfg.get("seed_base", "mib-same-model-0.1")),
-            )
-        factories[bid] = make_factory
+    def _build_agent(condition: str, recorder: InvocationRecorder) -> SameModelAgent:
+        mem = dict(common_memory)
+        if condition in memory_limits and memory_limits[condition] is not None:
+            mem["max_memory_chars"] = memory_limits[condition]
+        if condition in memory_token_limits and memory_token_limits[condition] is not None:
+            mem["max_memory_tokens"] = memory_token_limits[condition]
+        return SameModelAgent(
+            condition=condition,
+            model_client=model_client,
+            system_prompt=system_prompt,
+            reasoning_policy=reasoning_policy,
+            model_parameters=copy.deepcopy(model_cfg.get("parameters") or {}),
+            recorder=recorder,
+            memory_config=mem,
+            empirical_eligible=empirical_client,
+            seed_policy=str(model_cfg.get("seed_policy", "paired_per_call")),
+            seed_base=str(model_cfg.get("seed_base", "mib-same-model-0.1")),
+        )
+
+    factories: dict[str, Callable[[], SameModelAgent]] = {
+        bid: (lambda c=bid: _build_agent(c, recorders[c])) for bid in CONDITIONS
+    }
+
+    store: CheckpointStore | None = None
+    if checkpoint_prefix is not None:
+        store = CheckpointStore(
+            checkpoint_prefix,
+            lock_digest=experiment_lock["digest"],
+            lock_metadata={"experiment_id": cfg["id"], "kind": "MIBSameModelCalibration"},
+            resume=resume,
+        )
 
     cal_cfg = cfg.get("calibration") or {}
     seeds = list(cal_cfg.get("instance_seeds") or [101, 202, 303, 404])
@@ -816,10 +943,18 @@ def run_same_model_calibration(experiment_path: str | Path) -> dict[str, Any]:
     try:
         raw, full_runs, schedule = _run_interleaved_full(
             templates=templates, schema=schema, factories=factories, seeds=seeds, repetitions=reps,
+            make_unit_factories=lambda u_recs: {bid: (lambda c=bid, r=u_recs[bid]: _build_agent(c, r)) for bid in CONDITIONS},
+            global_recorders=recorders,
+            max_concurrency=max_concurrency,
+            checkpoint=store,
         )
         causal = _run_causal_from_paired_b3(
             templates=templates, schema=schema, factory=factories["B3"], seeds=cseeds,
             repetitions=creps, full_runs=full_runs,
+            make_b3_factory=lambda r: (lambda rec=r: _build_agent("B3", rec)),
+            b3_recorder=recorders["B3"],
+            max_concurrency=max_concurrency,
+            checkpoint=store,
         )
         transfer_spec = dict(cal_cfg.get("transfer_diagnostics") or {})
         transfer_body = None
@@ -1094,7 +1229,10 @@ def _verify_same_model_report(report: dict[str, Any]) -> dict[str, Any]:
     telemetry = report["telemetry"]
     audit_telemetry = [telemetry[bid] for bid in CONDITIONS]
     reference = (report.get("additional_baselines") or {}).get("unbounded_reference") or {}
-    reference_required = (lock.get("memory_runtime", {}).get("memory_char_limits") or {}).get("B1") is not None
+    reference_required = (
+        (lock.get("memory_runtime", {}).get("memory_char_limits") or {}).get("B1") is not None
+        or (lock.get("memory_runtime", {}).get("memory_token_limits") or {}).get("B1") is not None
+    )
     if reference_required and reference:
         audit_telemetry.append(reference["telemetry"])
     reference_untruncated = (
@@ -1110,6 +1248,8 @@ def _verify_same_model_report(report: dict[str, Any]) -> dict[str, Any]:
         lifecycle_clean=checks.get("full_lifecycle_execution_clean", False),
     )
     if report.get("report_version") == "0.2.0":
+        if any("terminal_errors" in t and t.get("model_errors") != t.get("terminal_errors") for t in audit_telemetry):
+            errors.append("telemetry model_errors disagrees with terminal_errors")
         if fa != rebuilt_audit:
             errors.append("fairness_audit disagrees with retained telemetry/preflight/pairing evidence")
     else:

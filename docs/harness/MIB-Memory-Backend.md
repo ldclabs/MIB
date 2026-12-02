@@ -1,6 +1,6 @@
 # Runtime memory backend and lifecycle contract
 
-Implementation **0.14.0** provides a Track A runtime backend seam. It uses the existing `SameModelAgent`, runner, World tools, deterministic evaluators and score aggregation. The experimental AO `MemoryAdapter` remains a separate diagnostic interface. A participant's integrated Bot belongs to Track B even when it exposes this additional memory-only endpoint.
+Implementation **0.15.0** provides both `mib-memory-backend/0.1` and `mib-memory-backend/0.2` on the Track A runtime memory seam. It uses the existing `SameModelAgent`, runner, World tools, deterministic evaluators and score aggregation. The experimental AO `MemoryAdapter` remains a separate diagnostic interface. A participant's integrated Bot belongs to Track B even when it exposes this additional memory-only endpoint.
 
 ## Success gates and report versions
 
@@ -83,3 +83,22 @@ mib verify-score bot-report.json
 `bot-submission.json` contains `{ "id":"anda-bot", "transport":"http", "base_url":"http://127.0.0.1:18043", "timeout_seconds":120 }`. `--agent` and `--submission` are mutually exclusive. Remote HTTP requires `--allow-remote-http` and HTTPS; stdio retains the existing strict sandbox unless explicitly using the development flag `--allow-degraded-sandbox`. Integrated HTTP costs, including respond/act/close and correlated error extensions, are retained in `adapter_contract.reported_cost_snapshots` and `reported_costs_last`. Missing cost scope is unknown, not a delta or permission to sum.
 
 Generated backend experiments now share Core Program identities and complete rung validation. The lock freezes every episode/repetition and verification rejects missing schedule units. Public completed dialogues and spontaneous-output receipts are formation inputs, with their original provenance. A common `observe_decision_types` router and final rendered-context cap apply to both arms. See [the resolution ledger](MIB-v0.4-Review-Resolution.md).
+
+## Protocol evolution: `mib-memory-backend/0.2` (implementation 0.15.0)
+
+`mib-memory-backend/0.2` (prefix `/mib-memory/v0.2`) extends `0.1` with backward-compatible opt-in capabilities so graph memory and active cognitive engines (such as KIP/Anda Brain, Zep, Letta, Mem0, or custom backends) are not forced into flat text-chunk retrieval:
+
+| Operation / Field | Capability Flag | Purpose |
+| --- | --- | --- |
+| `retrieve` with `limit_tokens`, `tokenizer` | `token_budget` | Unified `o200k_base` reference token budgeting alongside `limit_chars`, eliminating 2–3.5× char-vs-token bias across JSON graphs, CJK text, and English prose. |
+| `observe` returning `attention_candidates` / `POST /attention` | `attention` | Zero-business-LLM-cost prospective trigger screening. With `agent.attention_gated_observe: true`, `SameModelAgent` skips `MODE: OBSERVE` LLM calls whenever no candidate is flagged. |
+| `POST /expand` (`{item_ids, limit_chars, limit_tokens, tokenizer}`) | `expand` | Read-only multi-hop expansion invoked by `SameModelAgent` when `agent.memory_tools_max_hops` (1–2) is enabled, strictly sharing the same total rendered memory budget. |
+| `POST /export_state` & `POST /restore` | `persisted_state` | Enables Track A evaluation on `MIB-Core-0.2-Session-Dev` (`session_isolation: "persisted_state"`). Backends on `0.1` or without `capabilities.persisted_state: true` are still rejected cleanly before preflight. |
+
+Set `"protocol_version": "mib-memory-backend/0.2"` (or `"auto"` to probe `v0.2` then fall back to `v0.1`) inside `memory_backend`.
+
+### Concurrency, durable checkpoints, and SDKs
+
+`mib-memory-backend-benchmark` now accepts `--max-concurrency N`, `--checkpoint <prefix>`, and `--resume`, persisting each completed `(instance, repetition)` unit to fsync'd `<prefix>.lock.json` and `<prefix>.units.jsonl` files bound to the experiment lock digest.
+
+Zero-boilerplate server SDKs for `mib-memory-backend/0.2` are shipped in Python (`mib_runner.sdk.MIBMemoryBackendBase`, `serve_memory_backend_http`, see `examples/sdk/memory_backend_v02_server.py`) and TypeScript (`sdk/typescript`).

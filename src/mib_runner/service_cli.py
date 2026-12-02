@@ -21,8 +21,10 @@ def main(argv=None):
     c=sp.add_parser("register-cycle"); c.add_argument("cycle"); c.add_argument("--store",required=True); c.add_argument("--profile",required=True); c.add_argument("--activate",action="store_true")
     a=sp.add_parser("activate-cycle"); a.add_argument("cycle")
     e=sp.add_parser("enqueue"); e.add_argument("submission"); e.add_argument("--cycle"); e.add_argument("--backend")
-    w=sp.add_parser("worker-once"); w.add_argument("--backend")
+    w=sp.add_parser("worker-once"); w.add_argument("--backend"); w.add_argument("--worker-id"); w.add_argument("--lease-seconds",type=int,default=300)
     sp.add_parser("recover-running")
+    sp.add_parser("reclaim-expired")
+    tok=sp.add_parser("issue-token"); tok.add_argument("--subject",required=True); tok.add_argument("--scopes",required=True,help="Comma-separated scopes"); tok.add_argument("--ttl-seconds",type=int,default=3600)
     j=sp.add_parser("job"); j.add_argument("job")
     sp.add_parser("jobs")
     l=sp.add_parser("leaderboard"); l.add_argument("--cycle"); l.add_argument("--profile")
@@ -69,10 +71,14 @@ def main(argv=None):
     elif args.cmd=="activate-cycle": emit(s.activate_cycle(args.cycle))
     elif args.cmd=="enqueue": emit(s.enqueue(args.submission,cycle_id=args.cycle,backend=args.backend))
     elif args.cmd=="worker-once":
-        result = s.worker_once(backend=args.backend)
+        result = s.worker_once(backend=args.backend, worker_id=args.worker_id, lease_seconds=args.lease_seconds)
         emit(result)
         return 3 if result["status"] == "failed" else 0
     elif args.cmd=="recover-running": emit({"requeued":s.db.requeue_running_jobs()})
+    elif args.cmd=="reclaim-expired": emit({"reclaimed":s.db.reclaim_expired_leases()})
+    elif args.cmd=="issue-token":
+        scopes=[x.strip() for x in args.scopes.split(",") if x.strip()]
+        emit({"token": s.issue_api_token(subject=args.subject, scopes=scopes, ttl_seconds=args.ttl_seconds), "subject": args.subject, "scopes": scopes, "ttl_seconds": args.ttl_seconds})
     elif args.cmd=="job": emit(s.get_job(args.job))
     elif args.cmd=="jobs": emit({"jobs":s.db.jobs()})
     elif args.cmd=="leaderboard": emit(s.leaderboard(cycle_id=args.cycle,profile_id=args.profile))

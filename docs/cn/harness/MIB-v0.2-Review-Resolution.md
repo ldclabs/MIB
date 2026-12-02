@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/harness/MIB-v0.2-Review-Resolution.md sha256=dc1db9ff67ab8c5112bd0ee01a439f64996b090485631a9b217c68bb6b41acb0 -->
 # 2026 年 9 月设计审查决议
 
 度量修订版本 0.3.0；实现版本 0.10.0。最初的审查针对 `50bba8b`，随后对修正前 commit `673631a` 进行了跟进审查。此前按要求未同步中文镜像。未调用任何子智能体（subagents）。

@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=README.md sha256=2ecbab9793c174251524a3385dea3e88c9478228ff1ef50d432842da40fd3d7a -->
 # MIB —— 记忆智能基准（Memory Intelligence Benchmark）
 
 [ [English](README.md) | 简体中文 ]
@@ -106,7 +107,7 @@ MIB 评测的不是一个孤立的检索器模块。
 
 ## MIB 评测维度
 
-MIB-Core 在 measurement revision 0.5（场景格式 v0.2）中评测六个核心能力维度：
+MIB-Core 在 measurement revision 0.5（场景格式 v0.2，实现版本 v0.15.0）中评测六个核心能力维度：
 
 | 能力维度 | 评测核心问题 |
 | --- | --- |

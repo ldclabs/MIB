@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/harness/MIB-v0.1-Calibration-Findings.md sha256=dbf20099dc2a848b445591122769924054c2e86f084628c80acbb7a080e52ef5 -->
 # MIB v0.1 基准校准结论报告
 
 **状态：** 参考测试桩校准（Reference-fixture calibration）  

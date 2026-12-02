@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/MIB-Specification.md sha256=d50012e3acceb2b404f52f14364a35744cf552e4d6d0b3e649ec410ca525ec34 -->
 # MIB 规范
 
 ## 记忆智能基准（Memory Intelligence Benchmark）—— 格式 v0.2，度量修订版本 0.5.0
@@ -394,3 +395,15 @@ Runner 遥测记录针对 observe、respond、act、maintenance 以及 reset 的
 固定模型校准和运行时记忆后端支持确认式会话边界。若 Profile 要求从 `persisted_state` 重建 Agent，执行入口会在联系模型前报告协议不支持。
 
 可选的 `observe_decision_types` 根据公开观测类型路由业务模型的观测决策。所有观测仍会进入记忆形成。相同的声明路由器应用于每个记忆臂，且绝不读取探针、相关性、Oracle 或触发标签。
+
+# 14. 实现 0.15.0 协议与度量增强
+
+实现版本 **0.15.0** 保持核心度量修订版 **0.5.0** 以及历史报告的向后核验完全不变，并新增以下向后兼容的协议、统计与工程扩展：
+
+1. **策略孪生 CFE 对齐**：`runner.py`、`dependence.py`、`scoring.py` 与 `schemas/mib-report.schema.json` 统一放行 `{"counterfactual_content", "counterfactual_policy"}`，消除显式声明策略孪生场景丢失 `follows` 记录导致的覆盖率门控失败。
+2. **区分可恢复重试与终态错误**：`model_clients.py` 新增对 HTTP 429/502/503/504 及瞬态连接异常的指数退避重试；`SameModelAgent` 与 `same_model_calibration.py` 区分 `recovered_retries`（含传输/HTTP/格式修复重试）与 `terminal_errors`，公平性门控仅拦截终态失败或跨臂显著失衡的重试率（`retry_rate_balanced`）。
+3. **小样本依赖门控统计推断升级**：`memory_dependence.inference_method` 新增 `stratified_paired_permutation`（$M \le 14$ 时精确枚举配对符号翻转，更大规模采用确定性种子蒙特卡洛）与 `hierarchical_beta_binomial`（对称 Jeffreys 共轭后验，避免小样本 `[1.0, 1.0]` 简并区间）；`memory_dependence.gate_scope` 新增 `pooled_with_positive_dimensions`（全局跨维度池化下界 $\ge \text{floor}$ 且每个加权维度点估计严格大于 `min_dimension_cfe` 且覆盖率完整）。新增 12 种子冻结候选配置 `profiles/MIB-Core-0.2-Frozen-Candidate.json`（在真实多模型校准完成前保持 `official: false`）。
+4. **统一 `o200k_base` 分词预算与 `interference_words` 迁移**：`mib_runner.tokenizer` 提供确定性 `o200k_base` 分词计量（安装 `tiktoken` 时优先精确计量，否则使用零依赖参考估计器 `o200k_base@mib-ref-v1`）支持 `max_memory_tokens` / `memory_token_limits`；生成实例与报告正式输出 `interference_words`（同时保留 `interference_tokens` 兼容别名）。
+5. **私有 `surface_bank` 全覆盖与受控多轮语篇实现器**：私有措辞库新增覆盖承诺（`commitments`）、自我准则（`self_rules`）与工作流简报/目标（`workflow_briefs`）；新增可选 `measurement_regime.discourse_mode`（默认 `"sentence"`，可选 `"coreference"` 跨句代词指代与 `"meeting_notes"` 会议纪要语篇），保持 WorldModel、Oracle 与反事实孪生 100% 不变且成对。
+6. **分离提供商缓存与推理 Token 遥测**：`model_clients.py` 与 `MIBReport.efficiency` 显式拆分 `uncached_input_tokens`、`cached_input_tokens`、`cache_creation_input_tokens`、`reasoning_tokens` 与 `visible_output_tokens`（兼容 OpenAI/Anthropic/Gemini 用量结构）。
+7. **记忆后端 `0.2`、持久化断点与并发执行**：详见 [docs/cn/harness/MIB-Memory-Backend.md](harness/MIB-Memory-Backend.md) 中的 `mib-memory-backend/0.2`（`attention`、`expand`、`export_state`、`restore`、`persisted_state`、`attention_gated_observe`、有界多跳只读记忆工具）与 `--max-concurrency` / `--checkpoint` / `--resume`。

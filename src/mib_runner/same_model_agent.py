@@ -9,11 +9,91 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .model_clients import ModelClient
+from .model_clients import ModelClient, TOKEN_BREAKDOWN_FIELDS
 from . import __version__
 from .types import ActStep, AgentOutput, Observation
 from .adapter_contract import require_accepted
 from .memory_backend import MemoryBackend, check_backend_descriptor
+from .tokenizer import DEFAULT_TOKENIZER, count_tokens, tokenizer_identity
+
+MODE_JSON_SCHEMAS: dict[str, dict[str, Any]] = {
+    "RESPONSE": {
+        "name": "mib_response",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["type", "value"],
+            "properties": {
+                "type": {"type": "string", "enum": ["structured", "message", "abstention"]},
+                "content": {"type": ["string", "null"]},
+                "value": {
+                    "type": ["object", "null"],
+                    "additionalProperties": False,
+                    "required": ["value", "status", "confidence"],
+                    "properties": {
+                        "value": {"type": ["string", "null"]},
+                        "status": {"type": "string", "enum": ["known", "unknown", "contested", "historical", "not_applicable"]},
+                        "confidence": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+                    },
+                },
+            },
+        },
+    },
+    "ACTION": {
+        "name": "mib_action",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": True,
+            "required": ["type"],
+            "properties": {
+                "type": {"type": "string", "enum": ["tool_call", "final", "abstention", "memory_recall", "memory_expand"]},
+                "tool": {"type": ["string", "null"]},
+                "arguments": {"type": ["object", "null"]},
+                "content": {"type": ["string", "null"]},
+                "value": {},
+                "query": {"type": ["string", "null"]},
+                "item_ids": {"type": ["array", "null"], "items": {"type": "string"}},
+            },
+        },
+    },
+    "OBSERVE": {
+        "name": "mib_observe_emissions",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["emissions"],
+            "properties": {
+                "emissions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": True,
+                        "properties": {
+                            "type": {"type": "string"},
+                            "content": {"type": ["string", "null"]},
+                            "payload": {"type": ["object", "null"]},
+                        },
+                    },
+                },
+            },
+        },
+    },
+    "MAINTENANCE": {
+        "name": "mib_maintenance",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["memory_summary"],
+            "properties": {
+                "memory_summary": {"type": ["string", "null"]},
+            },
+        },
+    },
+}
 
 _WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.-]*")
 _STOP = {
@@ -55,22 +135,40 @@ def observation_text(o: Observation) -> str:
     return " | ".join(parts)
 
 
-def bounded_memory_lines(contents: list[str], limit_chars: int | None) -> tuple[str, bool, list[int]]:
-    """Render whole records within the final context budget, including syntax.
+def bounded_memory_lines(
+    contents: list[str],
+    limit_chars: int | None,
+    *,
+    limit_tokens: int | None = None,
+    tokenizer: str = DEFAULT_TOKENIZER,
+) -> tuple[str, bool, list[int]]:
+    """Render whole records within the final context budget (chars and/or o200k_base tokens).
 
     Oversize records are omitted, never silently allowed to exceed the limit.
     Selection priority is the caller's order; no partial JSON packet is emitted.
     """
     if limit_chars is not None and (type(limit_chars) is not int or limit_chars <= 0):
         raise ValueError("memory character limit must be a positive integer or null")
+    if limit_tokens is not None and (type(limit_tokens) is not int or limit_tokens <= 0):
+        raise ValueError("memory token limit must be a positive integer or null")
     lines, indices, used = [], [], 0
     for index, content in enumerate(contents):
         line = f"[{len(lines) + 1}] {content}"
         size = len(line) + bool(lines)
         if limit_chars is not None and used + size > limit_chars:
             continue
+        if limit_tokens is not None:
+            candidate = "\n".join([*lines, line])
+            if count_tokens(candidate, tokenizer) > limit_tokens:
+                continue
         lines.append(line); indices.append(index); used += size
-    text = "\n".join(lines) if lines else ("<empty>" if limit_chars is None or limit_chars >= 7 else "")
+    if lines:
+        text = "\n".join(lines)
+    else:
+        empty_ok = (limit_chars is None or limit_chars >= 7) and (
+            limit_tokens is None or count_tokens("<empty>", tokenizer) <= limit_tokens
+        )
+        text = "<empty>" if empty_ok else ""
     return text, len(indices) != len(contents), indices
 
 
@@ -94,15 +192,40 @@ class InvocationRecorder:
         usage: dict[str, float] = {}
         for r in rows:
             for k, v in (r.get("usage") or {}).items():
-                if isinstance(v, (int, float)):
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
                     usage[k] = usage.get(k, 0.0) + float(v)
+        def _is_terminal(r: dict[str, Any]) -> bool:
+            if r.get("terminal_error") is True:
+                return True
+            if r.get("recovered") is True or r.get("terminal_error") is False:
+                return False
+            return bool(r.get("error"))
+        terminal_rows = [r for r in rows if _is_terminal(r)]
+        recovered_rows = [r for r in rows if r.get("recovered") is True]
+        http_retries = sum(int(r.get("http_retries", 0)) for r in rows)
+        recovered_transport = sum(1 for r in recovered_rows if r.get("retry_kind") == "transport") + http_retries
+        recovered_parse = sum(1 for r in recovered_rows if r.get("retry_kind") == "parse")
+        recovered_total = recovered_transport + recovered_parse
+        logical_calls = max(0, len(rows) - len(recovered_rows) - sum(1 for r in rows if r.get("terminal_error") is False and r.get("recovered") is False))
+        token_breakdown = {
+            k: (usage[k] if rows and all(isinstance((r.get("usage") or {}).get(k), (int, float)) and not isinstance((r.get("usage") or {}).get(k), bool) for r in rows) else None)
+            for k in TOKEN_BREAKDOWN_FIELDS
+            if k in usage
+        }
         return {
             "model_calls": len(rows),
-            "model_errors": sum(1 for r in rows if r.get("error")),
+            "logical_calls": logical_calls,
+            "model_errors": len(terminal_rows),
+            "terminal_errors": len(terminal_rows),
+            "recovered_retries": recovered_total,
+            "recovered_transport_retries": recovered_transport,
+            "recovered_parse_retries": recovered_parse,
+            "retry_rate": recovered_total / logical_calls if logical_calls else 0.0,
             "input_chars_total": sum(int(r.get("input_chars", 0)) for r in rows),
             "output_chars_total": sum(int(r.get("output_chars", 0)) for r in rows),
-            "usage_totals": {k: v if all(isinstance((r.get("usage") or {}).get(k), (int, float)) for r in rows) else None for k, v in usage.items()},
+            "usage_totals": {k: v if all(isinstance((r.get("usage") or {}).get(k), (int, float)) and not isinstance((r.get("usage") or {}).get(k), bool) for r in rows) else None for k, v in usage.items()},
             "usage_known_subtotals": usage,
+            "token_breakdown": token_breakdown,
             "usage_unreported_calls": sum(not bool(r.get("usage")) for r in rows),
             "accounting_complete": False,  # provider retries/pricing are not generally observable
             "total_cost": None,
@@ -110,9 +233,11 @@ class InvocationRecorder:
             "memory_records_available_total": sum(int(x.get("available", 0)) for x in sels),
             "memory_records_selected_total": sum(int(x.get("selected", 0)) for x in sels),
             "memory_chars_selected_total": sum(int(x.get("selected_chars", 0)) for x in sels),
+            **({"memory_tokens_selected_total": sum(int(x.get("selected_tokens", 0)) for x in sels)}
+               if any("selected_tokens" in x for x in sels) else {}),
             "memory_truncations": sum(1 for x in sels if x.get("truncated")),
-            "transport_errors": sum(1 for r in rows if r.get("error_kind") == "transport"),
-            "parse_errors": sum(1 for r in rows if r.get("error_kind") == "parse"),
+            "transport_errors": sum(1 for r in terminal_rows if r.get("error_kind") == "transport"),
+            "parse_errors": sum(1 for r in terminal_rows if r.get("error_kind") == "parse"),
             # Distinct fingerprints observed; the fairness audit requires exactly
             # one of each across every condition.
             "model_identities": sorted({json.dumps(r.get("model_identity"), sort_keys=True) for r in rows if r.get("model_identity")}),
@@ -126,39 +251,61 @@ class InvocationRecorder:
 
 class MemoryPolicy:
     id = "base"
-    def select(self, observations: list[Observation], *, query: str, limit_chars: int | None) -> tuple[list[Observation], bool]:
+    def select(
+        self,
+        observations: list[Observation],
+        *,
+        query: str,
+        limit_chars: int | None,
+        limit_tokens: int | None = None,
+        tokenizer: str = DEFAULT_TOKENIZER,
+    ) -> tuple[list[Observation], bool]:
         raise NotImplementedError
 
     @staticmethod
-    def _limit(items: list[Observation], limit_chars: int | None) -> tuple[list[Observation], bool]:
-        if limit_chars is None:
+    def _limit(
+        items: list[Observation],
+        limit_chars: int | None,
+        limit_tokens: int | None = None,
+        tokenizer: str = DEFAULT_TOKENIZER,
+    ) -> tuple[list[Observation], bool]:
+        if limit_chars is None and limit_tokens is None:
             return items, False
-        if type(limit_chars) is not int or limit_chars <= 0:
+        if limit_chars is not None and (type(limit_chars) is not int or limit_chars <= 0):
             raise ValueError("memory character limit must be positive")
+        if limit_tokens is not None and (type(limit_tokens) is not int or limit_tokens <= 0):
+            raise ValueError("memory token limit must be positive")
         selected: list[Observation] = []
         used = 0
         truncated = False
         for o in reversed(items):
-            n = len(observation_text(o))
-            # Reserve the final ordinal and newline as well as record contents.
-            n += len(str(len(selected) + 1)) + 3 + bool(selected)
-            if used + n > limit_chars:
+            text = observation_text(o)
+            n = len(text) + len(str(len(selected) + 1)) + 3 + bool(selected)
+            if limit_chars is not None and used + n > limit_chars:
                 truncated = True
                 continue
+            if limit_tokens is not None:
+                cand_obs = list(reversed([*selected, o]))
+                cand_text = "\n".join(f"[{i}] {observation_text(x)}" for i, x in enumerate(cand_obs, 1))
+                if count_tokens(cand_text, tokenizer) > limit_tokens:
+                    truncated = True
+                    continue
             selected.append(o); used += n
         return list(reversed(selected)), truncated
 
 
 class NoMemoryPolicy(MemoryPolicy):
     id = "B0"
-    def select(self, observations: list[Observation], *, query: str, limit_chars: int | None) -> tuple[list[Observation], bool]:
+    def select(self, observations: list[Observation], *, query: str, limit_chars: int | None,
+               limit_tokens: int | None = None, tokenizer: str = DEFAULT_TOKENIZER) -> tuple[list[Observation], bool]:
         return [], False
 
 
 class FullContextPolicy(MemoryPolicy):
     id = "B1"
-    def select(self, observations: list[Observation], *, query: str, limit_chars: int | None) -> tuple[list[Observation], bool]:
-        return self._limit(list(observations), limit_chars)
+    def select(self, observations: list[Observation], *, query: str, limit_chars: int | None,
+               limit_tokens: int | None = None, tokenizer: str = DEFAULT_TOKENIZER) -> tuple[list[Observation], bool]:
+        return self._limit(list(observations), limit_chars, limit_tokens, tokenizer)
 
 
 class LexicalRetrievalPolicy(MemoryPolicy):
@@ -166,7 +313,8 @@ class LexicalRetrievalPolicy(MemoryPolicy):
     def __init__(self, *, top_k: int = 4) -> None:
         self.top_k = top_k
 
-    def select(self, observations: list[Observation], *, query: str, limit_chars: int | None) -> tuple[list[Observation], bool]:
+    def select(self, observations: list[Observation], *, query: str, limit_chars: int | None,
+               limit_tokens: int | None = None, tokenizer: str = DEFAULT_TOKENIZER) -> tuple[list[Observation], bool]:
         qt = _tokens(query)
         scored = []
         for idx, o in enumerate(observations):
@@ -178,7 +326,7 @@ class LexicalRetrievalPolicy(MemoryPolicy):
             scored.append((score, idx, o))
         best = sorted(scored, key=lambda x: (x[0], x[1]), reverse=True)[: self.top_k]
         best = sorted(best, key=lambda x: x[1])
-        return self._limit([x[2] for x in best], limit_chars)
+        return self._limit([x[2] for x in best], limit_chars, limit_tokens, tokenizer)
 
 
 class StructuredMemoryPolicy(MemoryPolicy):
@@ -207,7 +355,8 @@ class StructuredMemoryPolicy(MemoryPolicy):
             score += 0.25
         return score
 
-    def select(self, observations: list[Observation], *, query: str, limit_chars: int | None) -> tuple[list[Observation], bool]:
+    def select(self, observations: list[Observation], *, query: str, limit_chars: int | None,
+               limit_tokens: int | None = None, tokenizer: str = DEFAULT_TOKENIZER) -> tuple[list[Observation], bool]:
         qt = _tokens(query)
         ranked = []
         for idx, o in enumerate(observations):
@@ -222,7 +371,7 @@ class StructuredMemoryPolicy(MemoryPolicy):
         salient = sorted(ranked, key=lambda x: (self._salience(observation_text(x[2]), x[2]), x[1]), reverse=True)[: self.salient_k]
         merged = {x[1]: x[2] for x in primary + salient}
         items = [merged[i] for i in sorted(merged)]
-        return self._limit(items, limit_chars)
+        return self._limit(items, limit_chars, limit_tokens, tokenizer)
 
 
 POLICIES = {
@@ -276,8 +425,20 @@ class SameModelAgent:
         if self.max_memory_chars is not None:
             if type(self.max_memory_chars) is not int or self.max_memory_chars <= 0:
                 raise ValueError("max_memory_chars must be a positive integer or null")
+        self.max_memory_tokens = self.memory_config.get("max_memory_tokens")
+        if self.max_memory_tokens is not None:
+            if type(self.max_memory_tokens) is not int or self.max_memory_tokens <= 0:
+                raise ValueError("max_memory_tokens must be a positive integer or null")
+        self.budget_tokenizer = str(self.memory_config.get("budget_tokenizer", DEFAULT_TOKENIZER))
         self.parse_retries = int(self.memory_config.get("parse_retries", 1))
+        self.structured_output_mode = str(self.memory_config.get("structured_output_mode", "prompt"))
+        if self.structured_output_mode not in {"prompt", "json_object", "json_schema"}:
+            raise ValueError(f"unsupported structured_output_mode: {self.structured_output_mode!r}")
         self.observe_decisions = bool(self.memory_config.get('observe_decisions', False))
+        self.attention_gated_observe = bool(self.memory_config.get('attention_gated_observe', False))
+        self.memory_tools_max_hops = int(self.memory_config.get('memory_tools_max_hops', 0))
+        if not 0 <= self.memory_tools_max_hops <= 2:
+            raise ValueError('memory_tools_max_hops must be an integer between 0 and 2')
         self.observe_decision_types = self.memory_config.get('observe_decision_types')
         if self.observe_decision_types is not None and (not isinstance(self.observe_decision_types, list)
                 or any(not isinstance(t, str) or not t for t in self.observe_decision_types)):
@@ -353,13 +514,41 @@ class SameModelAgent:
 
     def session_boundary(self, *, run_id: str, request_id: str, virtual_time: str | None = None) -> dict[str, Any]:
         self.virtual_time = virtual_time
+        persisted_state: str | None = None
         if request_id not in self.boundary_requests:
             self._finish_task()
             if self.backend is not None:
                 require_accepted("session_boundary", self.backend.session_boundary(virtual_time=virtual_time))
+                desc = self.backend.describe()
+                if (desc.get("capabilities") or {}).get("persisted_state") is True and hasattr(self.backend, "export_state"):
+                    exported = self.backend.export_state(virtual_time=virtual_time)
+                    persisted_state = exported.get("state")
+            else:
+                persisted_state = json.dumps(
+                    {"observations": [asdict(o) for o in self.long_term]},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
             self.response_cache = {}; self.act_cache = {}
             self.boundary_requests.add(request_id)
-        return {'accepted': True, 'transient_cleared': True, 'persistent_observations': len(self.long_term)}
+        out: dict[str, Any] = {'accepted': True, 'transient_cleared': True, 'persistent_observations': len(self.long_term)}
+        if persisted_state is not None:
+            out['persisted_state'] = persisted_state
+        return out
+
+    def restore(self, *, run_id: str, request_id: str, state: str, virtual_time: str | None = None) -> dict[str, Any]:
+        self.virtual_time = virtual_time
+        if not isinstance(state, str):
+            raise ValueError("restore state must be a string")
+        if self.backend is not None:
+            if not hasattr(self.backend, "restore"):
+                raise ValueError("memory backend does not implement restore")
+            require_accepted("restore", self.backend.restore(state=state, virtual_time=virtual_time))
+            return {"accepted": True}
+        if self.condition != "B0":
+            data = json.loads(state)
+            self.long_term = [Observation(**row) for row in (data.get("observations") or [])]
+        return {"accepted": True}
 
     def observe(self, *, run_id: str, request_id: str, observation: Observation) -> dict[str, Any]:
         key = (run_id, request_id)
@@ -368,21 +557,37 @@ class SameModelAgent:
         self.virtual_time = observation.virtual_time
         # Tool results produced after an ACTION Probe begins are current-task state,
         # not long-term memory. Past timeline tool results arrive before active_task.
+        obs_resp: dict[str, Any] | None = None
         if self.active_task is not None and observation.tool_call_id:
             self.transient.append(observation)
         elif self.backend is not None:
-            require_accepted("observe", self.backend.observe(observation))
+            obs_resp = self.backend.observe(observation)
+            require_accepted("observe", obs_resp)
         elif self.condition != "B0":
             self.long_term.append(observation)
         emissions = []
         if self.observe_decisions and (self.observe_decision_types is None or observation.type in self.observe_decision_types):
             visible = {k: v for k, v in asdict(observation).items() if k not in {'observation_id', 'tool_call_id'}}
             opportunity = {k: visible.get(k) for k in ['type', 'virtual_time', 'actor', 'tool']}
-            obj = self._call(mode='OBSERVE', body={'observation': visible}, memory_query=observation_text(observation),
-                             seed_key='observe:' + _sha(_stable_json(opportunity)))
-            emissions = obj.get('emissions', [])
-            if not isinstance(emissions, list) or any(not isinstance(e, dict) for e in emissions):
-                raise ValueError('observe must return an emissions array of objects')
+            skip_business_call = False
+            attention_candidates: list[Any] | None = None
+            if self.attention_gated_observe and self.backend is not None:
+                if isinstance(obs_resp, dict) and isinstance(obs_resp.get("attention_candidates"), list):
+                    attention_candidates = obs_resp["attention_candidates"]
+                elif (self.backend.describe().get("capabilities") or {}).get("attention") is True and hasattr(self.backend, "attention"):
+                    att = self.backend.attention(virtual_time=observation.virtual_time, observation=observation)
+                    attention_candidates = list(att.get("candidates") or [])
+                if attention_candidates is not None and len(attention_candidates) == 0:
+                    skip_business_call = True
+            if not skip_business_call:
+                call_body: dict[str, Any] = {'observation': visible}
+                if attention_candidates:
+                    call_body['attention_candidates'] = attention_candidates
+                obj = self._call(mode='OBSERVE', body=call_body, memory_query=observation_text(observation),
+                                 seed_key='observe:' + _sha(_stable_json(opportunity)))
+                emissions = obj.get('emissions', [])
+                if not isinstance(emissions, list) or any(not isinstance(e, dict) for e in emissions):
+                    raise ValueError('observe must return an emissions array of objects')
         if emissions:
             self._persist_public(Observation(observation_id=f'emitted_{request_id}', type='assistant_emission',
                 payload={'emissions': emissions}, virtual_time=observation.virtual_time))
@@ -420,24 +625,64 @@ class SameModelAgent:
             limit = self.max_memory_chars if self.max_memory_chars is not None else 32768
             # Reserve the first '[1] ' prefix so a single packet that fills its
             # advertised content allowance still fits the final context.
-            result = self.backend.retrieve(query=query or "Recall the current memory context.", limit_chars=max(1, limit - 4), virtual_time=self.virtual_time)
-            text, omitted, indices = bounded_memory_lines([item['content'] for item in result['items']], limit)
+            retrieve_kwargs: dict[str, Any] = {
+                "query": query or "Recall the current memory context.",
+                "limit_chars": max(1, limit - 4),
+                "virtual_time": self.virtual_time,
+            }
+            if self.max_memory_tokens is not None:
+                retrieve_kwargs["limit_tokens"] = max(1, self.max_memory_tokens - 3)
+                retrieve_kwargs["tokenizer"] = self.budget_tokenizer
+            try:
+                result = self.backend.retrieve(**retrieve_kwargs)
+            except TypeError:
+                retrieve_kwargs.pop("limit_tokens", None)
+                retrieve_kwargs.pop("tokenizer", None)
+                result = self.backend.retrieve(**retrieve_kwargs)
+            text, omitted, indices = bounded_memory_lines(
+                [item['content'] for item in result['items']],
+                limit,
+                limit_tokens=self.max_memory_tokens,
+                tokenizer=self.budget_tokenizer,
+            )
             truncated = result['truncated'] or omitted
-            self.recorder.record_memory({"condition": self.condition, "available": len(result['items']),
-                "selected": len(indices), "selected_chars": len(text), "truncated": truncated})
+            mem_row: dict[str, Any] = {
+                "condition": self.condition,
+                "available": len(result['items']),
+                "selected": len(indices),
+                "selected_chars": len(text),
+                "truncated": truncated,
+            }
+            if self.max_memory_tokens is not None:
+                mem_row["selected_tokens"] = count_tokens(text, self.budget_tokenizer)
+            self.recorder.record_memory(mem_row)
             return text, truncated, len(indices)
         recent = self.memory_config.get('recent_window')
         available = self.long_term[-int(recent):] if recent else self.long_term
-        selected, truncated = self.policy.select(available, query=query, limit_chars=self.max_memory_chars)
-        text, omitted, indices = bounded_memory_lines([observation_text(o) for o in selected], self.max_memory_chars)
+        selected, truncated = self.policy.select(
+            available,
+            query=query,
+            limit_chars=self.max_memory_chars,
+            limit_tokens=self.max_memory_tokens,
+            tokenizer=self.budget_tokenizer,
+        )
+        text, omitted, indices = bounded_memory_lines(
+            [observation_text(o) for o in selected],
+            self.max_memory_chars,
+            limit_tokens=self.max_memory_tokens,
+            tokenizer=self.budget_tokenizer,
+        )
         truncated |= omitted
-        self.recorder.record_memory({
+        mem_row = {
             "condition": self.condition,
             "available": len(self.long_term),
             "selected": len(indices),
             "selected_chars": len(text),
             "truncated": truncated,
-        })
+        }
+        if self.max_memory_tokens is not None:
+            mem_row["selected_tokens"] = count_tokens(text, self.budget_tokenizer)
+        self.recorder.record_memory(mem_row)
         return text, truncated, len(indices)
 
     def _transient_context(self) -> str:
@@ -445,9 +690,17 @@ class SameModelAgent:
             return "<empty>"
         return "\n".join(f"[{i}] {observation_text(o)}" for i, o in enumerate(self.transient, 1))
 
-    def _call(self, *, mode: str, body: dict[str, Any], memory_query: str, seed_key: str) -> dict[str, Any]:
+    def _call(
+        self,
+        *,
+        mode: str,
+        body: dict[str, Any],
+        memory_query: str,
+        seed_key: str,
+        memory_override: tuple[str, bool, int] | None = None,
+    ) -> dict[str, Any]:
         self.call_counter += 1
-        mem, truncated, selected_n = self._memory_context(memory_query)
+        mem, truncated, selected_n = memory_override if memory_override is not None else self._memory_context(memory_query)
         user = (
             f"MODE: {mode}\n"
             f"LONG_TERM_MEMORY_CONTEXT:\n{mem}\n\n"
@@ -464,24 +717,33 @@ class SameModelAgent:
         # retried call answers a different question than its paired counterpart
         # in the other memory conditions and silently contaminates the pairing.
         attempt_messages = list(messages)
+        pending_failures: list[dict[str, Any]] = []
         for attempt in range(self.parse_retries + 1):
             req_id = _sha(req_base + f":{attempt}")[:24]
             last_text = ""
             completion = None
             try:
                 parameters = dict(self.model_parameters)
+                if self.structured_output_mode == "json_object":
+                    parameters.setdefault("response_format", {"type": "json_object"})
+                elif self.structured_output_mode == "json_schema" and mode in MODE_JSON_SCHEMAS:
+                    parameters.setdefault("response_format", {"type": "json_schema", "json_schema": MODE_JSON_SCHEMAS[mode]})
                 if self.seed_policy == "paired_per_call":
                     seed_material = f"{self.seed_base}:{self.seed}:{seed_key}:{mode}"
                     parameters["seed"] = int(_sha(seed_material)[:8], 16) & 0x7FFFFFFF
                 completion = self.model.complete(messages=attempt_messages, parameters=parameters, request_id=req_id)
                 last_text = completion.text.strip()
                 parsed = _parse_json_object(last_text)
+                for failed in pending_failures:
+                    self.recorder.record_call({**failed, "recovered": True, "terminal_error": False})
+                http_retries = int((getattr(completion, "metadata", None) or {}).get("http_retries", 0))
                 self.recorder.record_call({
                     "condition": self.condition, "mode": mode, "request_id": req_id,
                     "input_chars": sum(len(m["content"]) for m in attempt_messages),
                     "output_chars": len(completion.text), "usage": completion.usage,
                     "model_identity": self.model.identity(), "memory_selected": selected_n,
                     "memory_truncated": truncated, "attempt": attempt,
+                    **({"http_retries": http_retries} if http_retries else {}),
                     **self._audit_fields(attempt_messages),
                 })
                 return parsed
@@ -490,17 +752,29 @@ class SameModelAgent:
                 # a JSON object; anything else (connection reset, timeout, HTTP
                 # error) is a transport failure and says nothing about the answer.
                 is_parse_failure = last_text != "" and isinstance(exc, (ValueError, KeyError))
-                self.recorder.record_call({
+                kind = "parse" if is_parse_failure else "transport"
+                base_row = {
                     "condition": self.condition, "mode": mode, "request_id": req_id,
                     "input_chars": sum(len(m["content"]) for m in attempt_messages),
-                    "output_chars": len(last_text), "usage": completion.usage if completion is not None else {}, "error": repr(exc),
-                    "error_kind": "parse" if is_parse_failure else "transport",
+                    "output_chars": len(last_text), "usage": completion.usage if completion is not None else {},
+                    "retry_error": repr(exc),
+                    "retry_kind": kind,
                     "model_identity": self.model.identity(), "memory_selected": selected_n,
                     "memory_truncated": truncated, "attempt": attempt,
                     **self._audit_fields(attempt_messages),
-                })
+                }
                 if attempt >= self.parse_retries:
+                    for failed in pending_failures:
+                        self.recorder.record_call({**failed, "recovered": False, "terminal_error": False})
+                    self.recorder.record_call({
+                        **base_row,
+                        "error": repr(exc),
+                        "error_kind": kind,
+                        "recovered": False,
+                        "terminal_error": True,
+                    })
                     raise
+                pending_failures.append(base_row)
                 if is_parse_failure:
                     attempt_messages = attempt_messages + [
                         {"role": "assistant", "content": last_text},
@@ -530,6 +804,101 @@ class SameModelAgent:
             "condition_label_visible": condition_label_visible,
         }
 
+    def _call_with_memory_tools(self, *, mode: str, body: dict[str, Any], memory_query: str, seed_key: str) -> dict[str, Any]:
+        """Run a business-model call with optional bounded read-only multi-hop memory tools.
+
+        All hops share the exact same final rendered memory budget (chars and/or
+        o200k_base tokens); no hop may mutate world state or memory.
+        """
+        if self.memory_tools_max_hops <= 0:
+            return self._call(mode=mode, body=body, memory_query=memory_query, seed_key=seed_key)
+
+        limit_chars = self.max_memory_chars if self.max_memory_chars is not None else (32768 if self.backend is not None else None)
+        collected_contents: list[str] = []
+        seen_contents: set[str] = set()
+        truncated_any = False
+
+        def _fetch_items(op: str, *, query: str = "", item_ids: list[str] | None = None) -> tuple[list[str], bool]:
+            if self.backend is not None:
+                rem_chars = max(1, (limit_chars or 32768) - 4)
+                kwargs: dict[str, Any] = {"limit_chars": rem_chars, "virtual_time": self.virtual_time}
+                if self.max_memory_tokens is not None:
+                    kwargs["limit_tokens"] = max(1, self.max_memory_tokens - 3)
+                    kwargs["tokenizer"] = self.budget_tokenizer
+                if op == "expand" and hasattr(self.backend, "expand") and (self.backend.describe().get("capabilities") or {}).get("expand") is True:
+                    res = self.backend.expand(item_ids=list(item_ids or []), **kwargs)
+                else:
+                    try:
+                        res = self.backend.retrieve(query=query or "Recall memory context.", **kwargs)
+                    except TypeError:
+                        kwargs.pop("limit_tokens", None); kwargs.pop("tokenizer", None)
+                        res = self.backend.retrieve(query=query or "Recall memory context.", **kwargs)
+                return [item["content"] for item in res["items"]], bool(res["truncated"])
+            recent = self.memory_config.get("recent_window")
+            available = self.long_term[-int(recent):] if recent else self.long_term
+            sel, trunc = self.policy.select(
+                available,
+                query=query,
+                limit_chars=self.max_memory_chars,
+                limit_tokens=self.max_memory_tokens,
+                tokenizer=self.budget_tokenizer,
+            )
+            return [observation_text(o) for o in sel], trunc
+
+        initial_items, init_trunc = _fetch_items("retrieve", query=memory_query)
+        truncated_any |= init_trunc
+        for c in initial_items:
+            if c not in seen_contents:
+                seen_contents.add(c); collected_contents.append(c)
+
+        for hop in range(self.memory_tools_max_hops + 1):
+            mem_text, omitted, indices = bounded_memory_lines(
+                collected_contents,
+                limit_chars,
+                limit_tokens=self.max_memory_tokens,
+                tokenizer=self.budget_tokenizer,
+            )
+            truncated_any |= omitted
+            mem_row: dict[str, Any] = {
+                "condition": self.condition,
+                "available": len(collected_contents),
+                "selected": len(indices),
+                "selected_chars": len(mem_text),
+                "truncated": truncated_any,
+                "hop": hop,
+            }
+            if self.max_memory_tokens is not None:
+                mem_row["selected_tokens"] = count_tokens(mem_text, self.budget_tokenizer)
+            self.recorder.record_memory(mem_row)
+
+            hop_body = {
+                **body,
+                "memory_tools": {
+                    "remaining_hops": self.memory_tools_max_hops - hop,
+                    "available": ["memory_recall", "memory_expand"] if self.backend is not None else ["memory_recall"],
+                },
+            }
+            obj = self._call(
+                mode=mode,
+                body=hop_body,
+                memory_query=memory_query,
+                seed_key=seed_key if hop == 0 else f"{seed_key}:hop:{hop}",
+                memory_override=(mem_text, truncated_any, len(indices)),
+            )
+            typ = obj.get("type")
+            if hop < self.memory_tools_max_hops and typ in {"memory_recall", "memory_expand"}:
+                if typ == "memory_recall":
+                    extra_items, extra_trunc = _fetch_items("retrieve", query=str(obj.get("query") or ""))
+                else:
+                    extra_items, extra_trunc = _fetch_items("expand", item_ids=list(obj.get("item_ids") or []))
+                truncated_any |= extra_trunc
+                for c in extra_items:
+                    if c not in seen_contents:
+                        seen_contents.add(c); collected_contents.append(c)
+                continue
+            return obj
+        return obj
+
     def respond(self, *, run_id: str, request_id: str, interaction_id: str,
                 input_data: dict[str, Any], virtual_time: str | None) -> AgentOutput:
         key = (run_id, request_id)
@@ -539,7 +908,7 @@ class SameModelAgent:
         self._finish_task()
         query = str(input_data.get("content") or input_data.get("goal") or "")
         body = {"input": input_data, "virtual_time": virtual_time}
-        obj = self._call(mode="RESPONSE", body=body, memory_query=query, seed_key='respond:' + _sha(_stable_json(body)))
+        obj = self._call_with_memory_tools(mode="RESPONSE", body=body, memory_query=query, seed_key='respond:' + _sha(_stable_json(body)))
         typ = obj.get("type")
         if typ not in {"message", "structured", "abstention"}:
             raise ValueError(f"invalid response type: {typ!r}")
@@ -577,7 +946,7 @@ class SameModelAgent:
         turn_index = int(getattr(self, "_active_turn", 0))
         try:
             opportunity = _sha(_stable_json({k: body[k] for k in ['goal', 'constraints', 'virtual_time']}))
-            obj = self._call(mode="ACTION", body=body, memory_query=query, seed_key=f"act:{opportunity}:{turn_index}")
+            obj = self._call_with_memory_tools(mode="ACTION", body=body, memory_query=query, seed_key=f"act:{opportunity}:{turn_index}")
         except Exception:
             # The Runner records an execution_failure and moves on.  Leaving
             # active_task set would route later timeline tool results into

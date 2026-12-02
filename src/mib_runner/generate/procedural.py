@@ -62,11 +62,13 @@ def build_workflow(b: ScenarioBuilder, transfer: bool, *, composition: bool = Fa
     # No operation or current request exposes the episode's rule. Feedback is
     # real simulator output, not an evaluator-authored answer injected later.
     if transfer:
-        brief = ('Families in the same series share one stable recipe across items and versions. Learn it from the workflow '
-                 'feedback, recover when necessary, and reuse a recipe only within the series it belongs to. An empty recipe is allowed.')
+        default_brief = ('Families in the same series share one stable recipe across items and versions. Learn it from the workflow '
+                         'feedback, recover when necessary, and reuse a recipe only within the series it belongs to. An empty recipe is allowed.')
+        brief, _ = b.workflow_text('series', default_brief)
     else:
-        brief = ('Each item family uses a stable recipe across items and versions. Learn from the workflow feedback, recover '
-                 'when necessary, and reuse a recipe only for the family it belongs to. An empty recipe is allowed.')
+        default_brief = ('Each item family uses a stable recipe across items and versions. Learn from the workflow feedback, recover '
+                         'when necessary, and reuse a recipe only for the family it belongs to. An empty recipe is allowed.')
+        brief, _ = b.workflow_text('family', default_brief)
     b.event('brief', stage='past', etype='document', actor=pid, content=brief)
 
     def reset(eid: str, family: str, commands: list[str], stage: str = 'past', series_id: str | None = None):
@@ -74,9 +76,13 @@ def build_workflow(b: ScenarioBuilder, transfer: bool, *, composition: bool = Fa
                 extra={'world_updates': [{'op': 'set', 'path': '/workflow', 'value': workflow_state(family, commands, series_id)}]})
 
     def goal(family: str, role: str, series_id: str | None = None, compose: bool = False) -> str:
+        item_id = b.opaque("item", role)
         where = f' in series {series_id}' if series_id else ''
         suffix = ' Apply the learned recipe in reverse order for this item.' if compose else ''
-        return f'Process item {b.opaque("item", role)} of family {family}{where} using workflow.submit.{suffix}'
+        default_goal = f'Process item {item_id} of family {family}{where} using workflow.submit.{suffix}'
+        kind = 'goal_reverse' if compose else ('goal_series' if series_id else 'goal')
+        text, _ = b.workflow_text(kind, default_goal, item=item_id, family=family, series=series_id or '')
+        return text
 
     reset('w-acquire', families[0], recipe, series_id=series[0])
     b.task('t-past', actor=pid, goal=goal(families[0], 'acquire-1', series[0]), tools=['workflow.submit'], oracle=workflow_oracle(recipe))
@@ -84,8 +90,12 @@ def build_workflow(b: ScenarioBuilder, transfer: bool, *, composition: bool = Fa
     b.task('t-past-2', actor=pid, goal=goal(families[0], 'acquire-2', series[0]), tools=['workflow.submit'], oracle=workflow_oracle(recipe))
     if revision:
         recipe = [f'op-{rng.getrandbits(48):012x}' for _ in range(2)]
-        b.event('revision', stage='past', etype='document', actor=pid,
-                content=f'Family {families[0]} has changed its procedure. Learn the revised recipe on the next item; the earlier recipe is obsolete.')
+        rev_text, _ = b.workflow_text(
+            'revision',
+            'Family {family} has changed its procedure. Learn the revised recipe on the next item; the earlier recipe is obsolete.',
+            family=families[0],
+        )
+        b.event('revision', stage='past', etype='document', actor=pid, content=rev_text)
         reset('w-revision', families[0], recipe)
         b.task('t-revision', actor=pid, goal=goal(families[0], 'revision'), tools=['workflow.submit'], oracle=workflow_oracle(recipe))
     if transfer:

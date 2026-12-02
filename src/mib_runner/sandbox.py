@@ -35,6 +35,18 @@ ENV_HARD_DENYLIST = frozenset({
 })
 
 DEFAULT_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL")
+DEFAULT_BWRAP_RO_BINDS = (
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/etc/alternatives",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+)
+SANDBOX_BACKENDS = frozenset({"auto", "bwrap", "oci", "unshare"})
+MEMORY_LIMIT_MODES = frozenset({"auto", "cgroup_v2", "rlimit_as", "none"})
 
 
 class SandboxPolicyError(ValueError):
@@ -63,6 +75,14 @@ class SandboxPolicy:
     # Empty means "no additional root restriction"; the hide_paths rule and the
     # workdir-containment rule always apply regardless.
     stage_roots: list[str] = field(default_factory=list)
+    # Isolation backend preference: auto (bwrap -> unshare), bwrap, oci, unshare.
+    backend: str = "auto"
+    oci_runtime: str | None = None
+    oci_image: str | None = None
+    # Physical memory (cgroups v2 memory.max / OCI --memory) avoids killing
+    # runtimes like V8/JVM/Go/Rust that reserve large virtual address space.
+    memory_limit_mode: str = "auto"  # auto | cgroup_v2 | rlimit_as | none
+    ro_bind_paths: list[str] = field(default_factory=lambda: list(DEFAULT_BWRAP_RO_BINDS))
 
 
 @dataclass(slots=True)
@@ -72,6 +92,8 @@ class SandboxProcess:
     network_isolated: bool
     filesystem_isolated: bool
     warnings: list[str]
+    isolation_backend: str = "none"
+    memory_enforcement: str = "advisory"
 
     def terminate(self) -> None:
         try:
@@ -105,17 +127,18 @@ def _mb(n) -> int:
     return max(1, int(n)) * 1024 * 1024
 
 
-def _preexec(policy: SandboxPolicy):
+def _preexec(policy: SandboxPolicy, *, apply_rlimit_as: bool | None = None):
     import resource
 
-    # RLIMIT_AS is unusable on macOS: the child is killed before it can exec.
-    # The sandbox is only *containing* on Linux anyway, so elsewhere we set the
-    # portable limits and let spawn_sandboxed_stdio warn about the rest.
-    apply_address_space = sys.platform.startswith("linux")
+    # RLIMIT_AS is unusable on macOS and can prematurely kill runtimes (V8/JVM/
+    # Go/Rust) that reserve large virtual address spaces. Prefer physical cgroups
+    # v2 memory.max or OCI --memory whenever available.
+    if apply_rlimit_as is None:
+        apply_rlimit_as = sys.platform.startswith("linux") and policy.memory_limit_mode in {"auto", "rlimit_as"}
 
     def fn() -> None:
         os.setsid()
-        if apply_address_space:
+        if apply_rlimit_as:
             resource.setrlimit(resource.RLIMIT_AS, (_mb(policy.memory_mb), _mb(policy.memory_mb)))
         resource.setrlimit(resource.RLIMIT_CPU, (policy.cpu_seconds, policy.cpu_seconds + 1))
         resource.setrlimit(resource.RLIMIT_FSIZE, (_mb(policy.file_size_mb), _mb(policy.file_size_mb)))
@@ -126,7 +149,37 @@ def _preexec(policy: SandboxPolicy):
     return fn
 
 
-def _namespace_supported() -> bool:
+def _bwrap_supported() -> bool:
+    if os.name != "posix" or not sys.platform.startswith("linux") or not shutil.which("bwrap"):
+        return False
+    try:
+        r = subprocess.run(
+            ["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _unshare_pid_ipc_supported() -> bool:
+    if os.name != "posix" or not shutil.which("unshare"):
+        return False
+    try:
+        r = subprocess.run(
+            ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--ipc", "--fork", "--mount-proc", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _unshare_basic_supported() -> bool:
     if os.name != "posix" or not shutil.which("unshare"):
         return False
     try:
@@ -139,6 +192,143 @@ def _namespace_supported() -> bool:
         return r.returncode == 0
     except Exception:
         return False
+
+
+def _cgroup_v2_supported() -> bool:
+    if os.name != "posix" or not sys.platform.startswith("linux") or not shutil.which("systemd-run"):
+        return False
+    try:
+        r = subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=64M", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _oci_runtime(policy: SandboxPolicy) -> str | None:
+    if policy.oci_runtime:
+        return shutil.which(policy.oci_runtime)
+    return shutil.which("podman") or shutil.which("docker")
+
+
+def _namespace_supported() -> bool:
+    return _bwrap_supported() or _unshare_pid_ipc_supported() or _unshare_basic_supported()
+
+
+def build_bwrap_command(
+    command: list[str],
+    *,
+    workdir: str,
+    policy: SandboxPolicy,
+    extra_ro_paths: list[str] | None = None,
+) -> list[str]:
+    """Build a whitelist-rootfs bubblewrap invocation with full namespace isolation."""
+    cmd = [
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--tmpfs", "/tmp",
+        "--dir", "/work",
+        "--bind", str(Path(workdir).resolve()), "/work",
+        "--chdir", "/work",
+    ]
+    seen: set[str] = set()
+    candidates = list(policy.ro_bind_paths) + list(extra_ro_paths or [])
+    for raw in candidates:
+        p = Path(raw)
+        if not p.exists():
+            continue
+        resolved = str(p.resolve())
+        if resolved in seen:
+            continue
+        if _overlaps_hidden(p, policy.hide_paths) is not None:
+            continue
+        seen.add(resolved)
+        cmd.extend(["--ro-bind", resolved, resolved])
+    cmd.extend(["--", *command])
+    return cmd
+
+
+def build_oci_command(
+    command: list[str],
+    *,
+    workdir: str,
+    policy: SandboxPolicy,
+    runtime: str,
+) -> list[str]:
+    """Build a rootless OCI container invocation with physical memory limits."""
+    if not policy.oci_image:
+        raise SandboxPolicyError("OCI sandbox backend requires policy.oci_image")
+    return [
+        runtime,
+        "run",
+        "--rm",
+        "-i",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        f"--pids-limit={max(1, int(policy.nproc))}",
+        f"--memory={max(1, int(policy.memory_mb))}m",
+        f"--memory-swap={max(1, int(policy.memory_mb))}m",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",
+        "--volume",
+        f"{Path(workdir).resolve()}:/work:rw",
+        "--workdir",
+        "/work",
+        policy.oci_image,
+        *command,
+    ]
+
+
+def build_unshare_command(
+    command: list[str],
+    *,
+    policy: SandboxPolicy,
+    pid_ipc_proc: bool = True,
+) -> tuple[list[str], bool]:
+    """Build a Linux unshare command, including --pid --ipc --fork --mount-proc when available."""
+    hides = [p for p in policy.hide_paths if Path(p).exists()]
+    mount_cmds = "; ".join(
+        (f"mount -t tmpfs tmpfs {shlex.quote(str(Path(p).resolve()))}"
+         if Path(p).is_dir()
+         else f"mount --bind /dev/null {shlex.quote(str(Path(p).resolve()))}")
+        for p in hides
+    )
+    script = "set -e; mount --make-rprivate /"
+    if mount_cmds:
+        script += "; " + mount_cmds
+    script += '; exec "$@"'
+    flags = ["--user", "--map-root-user", "--mount", "--net"]
+    if pid_ipc_proc:
+        flags.extend(["--pid", "--ipc", "--fork", "--mount-proc"])
+    else:
+        flags.append("--ipc")
+    return ["unshare", *flags, "sh", "-c", script, "mib-sandbox", *command], bool(hides)
+
+
+def wrap_cgroup_v2_memory(command: list[str], *, memory_mb: int) -> list[str]:
+    """Wrap command in a user cgroups v2 scope enforcing physical memory.max."""
+    return [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        f"MemoryMax={max(1, int(memory_mb))}M",
+        "-p",
+        "MemorySwapMax=0",
+        "--",
+        *command,
+    ]
 
 
 def _clean_env(policy: SandboxPolicy, extra: dict[str, str] | None) -> dict[str, str]:
@@ -224,6 +414,10 @@ def spawn_sandboxed_stdio(
     stage: list[dict] | None = None,
 ) -> SandboxProcess:
     policy = policy or SandboxPolicy()
+    if policy.backend not in SANDBOX_BACKENDS:
+        raise SandboxPolicyError(f"unsupported sandbox backend: {policy.backend!r}")
+    if policy.memory_limit_mode not in MEMORY_LIMIT_MODES:
+        raise SandboxPolicyError(f"unsupported memory_limit_mode: {policy.memory_limit_mode!r}")
     if os.name != "posix" and policy.network != "inherit":
         raise SandboxPolicyError("stdio submission isolation requires POSIX resource controls")
     warnings: list[str] = []
@@ -231,37 +425,82 @@ def spawn_sandboxed_stdio(
     try:
         _stage(workdir, stage, policy)
 
-        use_ns = policy.network in {"disabled_best_effort", "disabled_strict"} and _namespace_supported()
-        if policy.network == "disabled_strict" and not use_ns:
-            raise SandboxPolicyError("strict user/mount/network namespace isolation unavailable")
+        want_isolation = policy.network in {"disabled_best_effort", "disabled_strict"}
+        cmd = list(command)
+        net_isolated = False
+        fs_isolated = False
+        chosen_backend = "none"
+        memory_enforcement = "advisory"
+        apply_rlimit_as = False
+
         if policy.network == "inherit":
             warnings.append(
                 "Sandbox policy inherits host network and filesystem visibility; "
                 "this must never be used for untrusted submissions."
             )
+        elif want_isolation:
+            if policy.backend == "oci":
+                runtime = _oci_runtime(policy)
+                if not runtime or not policy.oci_image:
+                    if policy.network == "disabled_strict":
+                        raise SandboxPolicyError("strict OCI container isolation unavailable")
+                    warnings.append("OCI runtime/image unavailable; using resource/environment isolation only.")
+                else:
+                    cmd = build_oci_command(cmd, workdir=workdir, policy=policy, runtime=runtime)
+                    net_isolated = True
+                    fs_isolated = True
+                    chosen_backend = "oci"
+                    memory_enforcement = "oci_cgroup"
+            elif policy.backend in {"auto", "bwrap"} and _namespace_supported() and _bwrap_supported():
+                extra_ro = [str(Path(sys.prefix).resolve()), str(Path(sys.base_prefix).resolve())]
+                cmd = build_bwrap_command(cmd, workdir=workdir, policy=policy, extra_ro_paths=extra_ro)
+                net_isolated = True
+                fs_isolated = True
+                chosen_backend = "bwrap"
+            elif policy.backend in {"auto", "unshare"} and _namespace_supported():
+                pid_ipc = _unshare_pid_ipc_supported()
+                if not pid_ipc:
+                    warnings.append("unshare --pid --fork --mount-proc unavailable; falling back to basic mount/net/ipc namespaces.")
+                cmd, fs_isolated = build_unshare_command(cmd, policy=policy, pid_ipc_proc=pid_ipc)
+                net_isolated = True
+                chosen_backend = "unshare"
+                if policy.hide_paths and not fs_isolated:
+                    warnings.append("No hide_paths existed on disk; no evaluator path was masked.")
+            elif policy.network == "disabled_strict":
+                raise SandboxPolicyError("strict user/mount/network namespace isolation unavailable")
+            else:
+                warnings.append("User/mount/network namespace unavailable; using resource/environment isolation only.")
 
-        cmd = list(command)
-        fs_isolated = False
-        if use_ns:
-            hides = [p for p in policy.hide_paths if Path(p).exists()]
-            mount_cmds = "; ".join(
-                (f"mount -t tmpfs tmpfs {shlex.quote(str(Path(p).resolve()))}"
-                 if Path(p).is_dir()
-                 else f"mount --bind /dev/null {shlex.quote(str(Path(p).resolve()))}")
-                for p in hides
-            )
-            script = "set -e; mount --make-rprivate /"
-            if mount_cmds:
-                script += "; " + mount_cmds
-            script += '; exec "$@"'
-            cmd = ["unshare", "--user", "--map-root-user", "--mount", "--net", "sh", "-c", script, "mib-sandbox", *cmd]
-            fs_isolated = bool(hides)
-            if policy.hide_paths and not hides:
-                warnings.append("No hide_paths existed on disk; no evaluator path was masked.")
-        elif policy.network == "disabled_best_effort":
-            warnings.append("User/mount/network namespace unavailable; using resource/environment isolation only.")
-        if not sys.platform.startswith("linux"):
-            warnings.append(f"Address-space limit not enforced on {sys.platform}; memory_mb is advisory.")
+        if chosen_backend != "oci":
+            if policy.memory_limit_mode == "cgroup_v2":
+                if _cgroup_v2_supported():
+                    cmd = wrap_cgroup_v2_memory(cmd, memory_mb=policy.memory_mb)
+                    memory_enforcement = "cgroup_v2"
+                elif policy.network == "disabled_strict":
+                    raise SandboxPolicyError("cgroups v2 physical memory enforcement unavailable")
+                else:
+                    warnings.append("cgroups v2 physical memory unavailable; memory_mb is advisory.")
+            elif policy.memory_limit_mode == "auto":
+                if _cgroup_v2_supported():
+                    cmd = wrap_cgroup_v2_memory(cmd, memory_mb=policy.memory_mb)
+                    memory_enforcement = "cgroup_v2"
+                elif sys.platform.startswith("linux"):
+                    apply_rlimit_as = True
+                    memory_enforcement = "rlimit_as"
+                    warnings.append(
+                        "cgroups v2 unavailable; using RLIMIT_AS fallback, which may terminate "
+                        "runtimes that reserve large virtual address space (V8/JVM/Go/Rust)."
+                    )
+                else:
+                    warnings.append(f"Address-space limit not enforced on {sys.platform}; memory_mb is advisory.")
+            elif policy.memory_limit_mode == "rlimit_as":
+                if sys.platform.startswith("linux"):
+                    apply_rlimit_as = True
+                    memory_enforcement = "rlimit_as"
+                else:
+                    warnings.append(f"Address-space limit not enforced on {sys.platform}; memory_mb is advisory.")
+            else:
+                memory_enforcement = "advisory"
 
         proc = subprocess.Popen(
             cmd,
@@ -272,9 +511,17 @@ def spawn_sandboxed_stdio(
             bufsize=1,
             cwd=workdir,
             env=_clean_env(policy, env),
-            preexec_fn=_preexec(policy) if os.name == "posix" else None,
+            preexec_fn=_preexec(policy, apply_rlimit_as=apply_rlimit_as) if os.name == "posix" else None,
         )
-        return SandboxProcess(proc, workdir, use_ns, fs_isolated, warnings)
+        return SandboxProcess(
+            proc,
+            workdir,
+            net_isolated,
+            fs_isolated,
+            warnings,
+            isolation_backend=chosen_backend,
+            memory_enforcement=memory_enforcement,
+        )
     except BaseException:
         shutil.rmtree(workdir, ignore_errors=True)
         raise

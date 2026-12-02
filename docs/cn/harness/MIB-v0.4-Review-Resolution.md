@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/harness/MIB-v0.4-Review-Resolution.md sha256=fcc6fee4bbc90ac02203c4783a4201a6d8d057ca8c268dc0ad14b5c410c43f59 -->
 # 2026-09-23 设计审查实施台账（第一轮）
 
 > 度量版本 0.4.0 的历史台账。下文中的依赖门槛、先导预算以及若干程序构造已在度量版本 0.5.0 中修订；详见 [v0.5 台账](MIB-v0.5-Review-Resolution.md)。

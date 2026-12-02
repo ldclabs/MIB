@@ -3953,4 +3953,9 @@ which is enough to begin implementing an end-to-end reference runner.
 
 P6 uses the existing eight operations plus an explicitly declared, read-only `learning_audit` extension. This is not a new core capability or automatic learning admission. See [the versioned contract and limits](harness/MIB-Learning-Longitudinal.md). The current persistent Bot host cannot claim the normal or ungated learning condition without the native executor/independent-observer binding.
 
-P6 在八个既有操作之外使用显式声明的只读 `learning_audit` 扩展；这不自动构成原生学习支持。正常组与无门槛组仍须完成真实 executor、独立 observer 和冻结 trial 接线。
+### Implementation 0.15.0 Adapter Hardening & Official SDKs
+
+- **Host memory & payload protection**: `AgentHost` enforces monotonic-clock idle session TTL eviction (`session_ttl_seconds`, default 3600 s) and an active session cap (`max_active_sessions`, default 256, returning `capacity_exceeded`). The HTTP server enforces `MAX_HTTP_REQUEST_BYTES` (16 MiB) before reading request bodies, returning HTTP `413` (`payload_too_large`) on oversize payloads.
+- **Structured output & controlled plain-text evaluation**: `mib_runner.evaluator` exports `STRUCTURED_ANSWER_JSON_SCHEMA` and `REMINDER_ENVELOPE_JSON_SCHEMA`, and `SameModelAgent` supports `structured_output_mode` (`"prompt"`, `"json_object"`, `"json_schema"`). Plain-text scalar parsing strips unambiguous single-clause declarative lead-ins (e.g., `"Answer: My timezone is UTC+1"`) while strictly rejecting negation, disjunction, enumeration, and multi-sentence hedging; plain-text reminders accept a finite exact-sentence synonym vocabulary while rejecting extra trailing text.
+- **Socket-free testing**: `InMemoryAgentAdapter` and `invoke_http_handler` allow full lifecycle and HTTP handler verification without binding TCP loopback sockets.
+- **Zero-boilerplate SDKs**: Python (`mib_runner.sdk`: `MIBAgentBase`, `@mib_agent`, `MIBMemoryBackendBase`, `serve_memory_backend_http`, examples in `examples/sdk/`) and TypeScript (`sdk/typescript`: `@ldclabs/mib-sdk` with zero runtime dependencies).

@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/harness/hidden-evaluation-notes.md sha256=65b58b50da1cc63f346c3c2bdb88b63ea69cf1473536440c239c90922d44d892 -->
 # MIB 隐藏评测基础设施工程说明
 
 **适用范围：** 隐藏黑盒评测基础设施、延迟采样探针机制、外部智能体传输协议与提交沙箱隔离。

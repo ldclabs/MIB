@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/experimental/MIB-Transfer-Intelligence.md sha256=b7941360adcce66062b74ad2aeea47665db9a6ad6b922fdaad5ce0d5f652ed76 -->
 # MIB 迁移智能（Transfer Intelligence）
 
 ## 形成、路由、采纳与迁移距离

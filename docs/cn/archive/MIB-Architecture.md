@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/archive/MIB-Architecture.md sha256=2dd4a0f6ea91c9e1364607466fa0bbf8a10135f9bc6130ef127bf05dc14dc77c -->
 # MIB 架构设计规范
 
 > **已废弃的设计草案。** 仅保留用于设计推导背景与历史记录。规范文本见 [`docs/cn/MIB-Specification.md`](../MIB-Specification.md)；若二者存在分歧，以 Specification 和参考实现为准。

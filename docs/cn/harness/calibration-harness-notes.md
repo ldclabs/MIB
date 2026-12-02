@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/harness/calibration-harness-notes.md sha256=84c947cf7944a80cb76d25a27ee81cda5080e058a72704bf955231901a027d89 -->
 # MIB v0.1 校准框架与基线套件说明
 
 本模块为 36 个官方 `MIB-Core-0.1` 隐藏评测集（Hidden Eval）与私有保留集（Private Holdout）场景模板提供评测端实证校准机制。

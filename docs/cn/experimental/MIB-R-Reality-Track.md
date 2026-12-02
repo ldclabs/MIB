@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/experimental/MIB-R-Reality-Track.md sha256=c84a92d92713594f7d90f2cc2251622a96bb03236241dd8a37c47ad266f5849c -->
 # MIB-R —— 现实任务评测轨（Reality Track）
 
 ## 记忆智能基准（MIB）面向真实外部任务环境的评测规范

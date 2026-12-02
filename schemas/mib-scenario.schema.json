@@ -430,10 +430,24 @@
           "type": "integer",
           "minimum": 0
         },
+        "interference_words": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Whitespace words of the interference block (distance in words, §8.1)."
+        },
         "interference_tokens": {
           "type": "integer",
           "minimum": 0,
-          "description": "Whitespace tokens of the interference block (distance in tokens, §8.1)."
+          "description": "Legacy alias for interference_words (whitespace words, not tokenizer tokens)."
+        },
+        "discourse_mode": {
+          "type": "string",
+          "enum": [
+            "sentence",
+            "coreference",
+            "meeting_notes"
+          ],
+          "description": "Optional discourse realization mode used during scenario generation."
         },
         "distance_hours": {
           "type": "number",

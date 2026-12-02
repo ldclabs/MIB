@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/harness/MIB-v0.1-Calibration-Harness.md sha256=2d4427fa90f5fcaa8674514cb93bcbf14a1e487a62c33d09d53dc699d7b9fd4a -->
 # MIB v0.1 基准校准执行框架
 
 **版本：** 0.1-draft  

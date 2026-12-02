@@ -12,6 +12,7 @@ part of this repository.  Tests that need it resolve it through
 from __future__ import annotations
 
 import os
+import socket
 import sys
 from pathlib import Path
 
@@ -57,6 +58,21 @@ SANDBOX_REASON = (
     "submission sandbox requires usable Linux user/mount/network namespaces; "
     "unavailable or disabled on " + sys.platform
 )
+
+
+def _tcp_bind_supported() -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return True
+    except (PermissionError, OSError):
+        return False
+    finally:
+        s.close()
+
+
+TCP_BIND_AVAILABLE = _tcp_bind_supported()
+TCP_BIND_REASON = "local loopback TCP socket bind is prohibited in this sandbox"
 
 
 def slice_files(families: tuple[str, ...]) -> list[Path]:

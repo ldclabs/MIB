@@ -58,6 +58,9 @@ def main(argv=None) -> int:
     p.add_argument("--report-schema")
     p.add_argument("--lock-only", action="store_true")
     p.add_argument("--estimate-only", action="store_true")
+    p.add_argument("--max-concurrency", type=int, default=1, help="Number of independent episode units to run concurrently")
+    p.add_argument("--checkpoint", help="Durable checkpoint prefix (<prefix>.lock.json + <prefix>.units.jsonl)")
+    p.add_argument("--resume", action="store_true", help="Resume from an existing --checkpoint matching the experiment lock")
     args = p.parse_args(argv)
 
     cfg, paths = load_experiment(args.experiment)
@@ -83,7 +86,12 @@ def main(argv=None) -> int:
 
     if not args.output_json:
         raise SystemExit("--output-json is required unless --lock-only is used")
-    report = run_same_model_calibration(args.experiment)
+    report = run_same_model_calibration(
+        args.experiment,
+        max_concurrency=args.max_concurrency,
+        checkpoint_prefix=args.checkpoint,
+        resume=args.resume,
+    )
     if args.report_schema:
         schema = json.loads(Path(args.report_schema).read_text(encoding="utf-8"))
         jsonschema.Draft202012Validator(schema).validate(report)

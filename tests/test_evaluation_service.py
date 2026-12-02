@@ -14,7 +14,7 @@ from mib_runner.service_signing import derive_ed25519_private_key, sign_json_ed2
 
 import pytest
 
-from paths import SANDBOX_AVAILABLE, SANDBOX_REASON, EXAMPLES, PRIVATE_EVAL_STORE_DEMO, REPORT_SCHEMA_PATH, SCENARIO_SCHEMA_PATH, SCHEMAS
+from paths import SANDBOX_AVAILABLE, SANDBOX_REASON, TCP_BIND_AVAILABLE, TCP_BIND_REASON, EXAMPLES, PRIVATE_EVAL_STORE_DEMO, REPORT_SCHEMA_PATH, SCENARIO_SCHEMA_PATH, SCHEMAS
 
 
 def make_service(tmp_path: Path) -> EvaluationService:
@@ -117,6 +117,7 @@ def test_service_http_requires_api_token(tmp_path, monkeypatch):
         make_service_handler(svc)
 
 
+@pytest.mark.skipif(not TCP_BIND_AVAILABLE, reason=TCP_BIND_REASON)
 def test_service_http_health(tmp_path, monkeypatch):
     svc=make_service(tmp_path)
     monkeypatch.setenv(svc.config.api_token_env,'test-token')

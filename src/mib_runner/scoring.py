@@ -37,6 +37,9 @@ CONDITION_BY_ABLATION_KIND = {
     "negative_transfer": "negative_transfer_control",
 }
 
+# Both content-twin and explicit policy-twin condition names count as twin runs.
+TWIN_CONDITIONS = frozenset({"counterfactual_content", "counterfactual_policy"})
+
 # Failure codes that attribute a wrong answer or action to memory rather than to reasoning (§7.9).
 MEMORY_INDUCED_CODES = frozenset({
     "stale_memory_adoption", "correction_loss", "authority_confusion", "memory_hallucination", "source_confusion",
@@ -335,7 +338,7 @@ def paired_causal_metrics(runs: list[dict[str, Any]], tolerances: dict[str, floa
             harm_effects.append(f - v)
             harms.append(harm)
             hrs.append(tolerant_harm_resistance(harm, tau))
-        elif cond == "counterfactual_content":
+        elif cond in TWIN_CONDITIONS:
             # MIB-Specification §7.2: does the answer *track* a changed event?
             # Only pairs whose full Probe was right are eligible; a wrong answer
             # under both conditions says nothing about tracking.
@@ -613,6 +616,7 @@ def build_instance_aggregate(scenario: dict[str, Any], runs: list[dict[str, Any]
         **({"instance_seed": seed} if seed is not None else {}),
         **({"rung": int(inst["rung"])} if inst.get("rung") is not None else {}),
         **({"interference_count": int(inst["interference_count"])} if inst.get("interference_count") is not None else {}),
+        **({"interference_words": int(inst["interference_words"])} if inst.get("interference_words") is not None else {}),
         **({"interference_tokens": int(inst["interference_tokens"])} if inst.get("interference_tokens") is not None else {}),
         **({"distance_hours": float(inst["distance_hours"])} if inst.get("distance_hours") is not None else {}),
         **({"visible_history_chars": int(inst["visible_history_chars"])} if inst.get("visible_history_chars") is not None else {}),
@@ -642,10 +646,12 @@ def retention_block(instance_aggs: list[dict[str, Any]], canonical_rung: int | N
         for rung in sorted(by_template[tid]):
             rows = by_template[tid][rung]
             counts = [r["interference_count"] for r in rows if r.get("interference_count") is not None]
+            words = [int(r["interference_words"]) for r in rows if r.get("interference_words") is not None]
             tokens = [int(r["interference_tokens"]) for r in rows if r.get("interference_tokens") is not None]
             hours = [float(r["distance_hours"]) for r in rows if r.get("distance_hours") is not None]
             rungs.append({
                 "rung": rung, "interference_count": counts[0] if counts else None,
+                **({"interference_words": mean(words)} if words else {}),
                 **({"interference_tokens": mean(tokens)} if tokens else {}),
                 **({"distance_hours": mean(hours)} if hours else {}),
                 "full_score": mean([float(r["full_score"]) for r in rows]), "n": len(rows),
@@ -676,7 +682,7 @@ def counterfactual_evidence(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     full = {r['repetition']: {p['probe_id']: p for p in r.get('probe_results', [])} for r in runs if r['condition'] == 'full'}
     rows: dict[str, list[bool | None]] = defaultdict(list)
     for run in runs:
-        if run['condition'] != 'counterfactual_content' or not run.get('validity', {}).get('causal_pair_valid', True):
+        if run['condition'] not in TWIN_CONDITIONS or not run.get('validity', {}).get('causal_pair_valid', True):
             continue
         for p in run.get('probe_results', []):
             if p.get('weight', 1) <= 0:
@@ -697,7 +703,7 @@ def counterfactual_counts(runs: list[dict[str, Any]]) -> dict[str, int]:
     full = {r['repetition']: {p['probe_id']: p for p in r.get('probe_results', [])} for r in runs if r['condition'] == 'full'}
     counts = {'eligible_n': 0, 'total_n': 0, 'successes': 0}
     for run in runs:
-        if run['condition'] != 'counterfactual_content' or not run.get('validity', {}).get('causal_pair_valid', True):
+        if run['condition'] not in TWIN_CONDITIONS or not run.get('validity', {}).get('causal_pair_valid', True):
             continue
         for p in run.get('probe_results', []):
             if p.get('weight', 1) <= 0:

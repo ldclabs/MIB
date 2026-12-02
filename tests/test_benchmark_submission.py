@@ -9,9 +9,10 @@ from mib_runner.agents import ReferenceMemoryAgent
 from mib_runner.cli import main, build_parser
 from mib_runner.report import verify_score
 from mib_runner.server import make_http_handler
-from paths import DEV_PACK, SCENARIO_SCHEMA_PATH, REPORT_SCHEMA_PATH
+from paths import DEV_PACK, SCENARIO_SCHEMA_PATH, REPORT_SCHEMA_PATH, TCP_BIND_AVAILABLE, TCP_BIND_REASON
 
 
+@pytest.mark.skipif(not TCP_BIND_AVAILABLE, reason=TCP_BIND_REASON)
 def test_public_benchmark_submission_uses_real_http_adapter(tmp_path, monkeypatch):
     import mib_runner.cli as cli
     real_build = cli.build_submission_runtime

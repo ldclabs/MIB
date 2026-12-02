@@ -413,24 +413,24 @@ Leaderboard entry
 
 The trust chain does not prove that benchmark maintainers selected perfect Scenarios. It proves which declared benchmark artifacts and service identity produced a published Result.
 
-## 16. Production Gaps
+## 16. Hardening Status (0.15.0) & Remaining Production Gaps
 
-The reference service deliberately leaves several production concerns for the next stage:
+Implementation **0.15.0** hardens the reference evaluation service and sandbox on the following operational controls:
+
+- **SQLite concurrency & crash-safe worker leases**: `ServiceDB` enables `PRAGMA journal_mode=WAL` and `PRAGMA busy_timeout=5000`, and adds atomic `lease_owner` / `lease_expires_at` / `heartbeat_at` / `attempts` columns with automatic expired-lease reclamation (`reclaim_expired_leases`, `POST /jobs/<id>/heartbeat`, and background heartbeat renewal in `worker_once`).
+- **Scoped Ed25519 API tokens & controlled bundle uploads**: `service_signing` issues compact Ed25519-signed scoped credentials (`mibtok_v1.*` with `submissions:write`, `jobs:write`, `worker:run`, `compare:run`, `admin`) alongside the legacy static bearer token. `POST /submissions` accepts self-contained submission bundles and refuses raw server-local `spec_path` over HTTP unless `submission_root` is explicitly configured (`403 local_path_forbidden`).
+- **Whitelist sandbox & physical memory limits**: `sandbox.py` supports `bubblewrap` (`bwrap`) whitelist rootfs mounts, rootless OCI (`podman`/`docker`) with `--memory` and `--network=none`, hardened Linux `unshare` (`--pid --ipc --fork --mount-proc`), and cgroups v2 physical memory caps (`systemd-run --user --scope -p MemoryMax=...`) so runtimes that reserve large virtual address spaces (V8/Node.js, JVM, Go, Rust) are not killed by `RLIMIT_AS`.
+
+Remaining deployment tasks outside the reference service scope:
 
 ```text
-authenticated API / accounts
-artifact upload/object storage
-KMS/HSM key custody
-worker leases + retries
-OCI backend implementation
-microVM backend implementation
-network policy enforcement for HTTP submissions
-multi-node queue
-rate limiting
-submission quotas
+artifact object storage & CDN
+KMS/HSM key custody & public key rotation policy
+microVM (Firecracker/Kata) isolation backend
+multi-node distributed queue & rate limiting / quotas
+network egress policy enforcement for remote HTTP submissions
 signed canonical Scenario Pack releases
-public key rotation policy
-leaderboard web UI
+public leaderboard web UI
 ```
 
-These are operational hardening tasks rather than changes to the MIB cognitive model.
+These are operational deployment tasks rather than changes to the MIB cognitive model.

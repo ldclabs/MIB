@@ -169,6 +169,8 @@ class StdioAgentAdapter:
         body = dict(body)
         body.setdefault("extensions", {})["mib.sandbox"] = {
             "transport": "stdio",
+            "isolation_backend": self.sandbox.isolation_backend,
+            "memory_enforcement": self.sandbox.memory_enforcement,
             "network_isolated": self.sandbox.network_isolated,
             "filesystem_isolated": self.sandbox.filesystem_isolated,
             "warnings": list(self.sandbox.warnings),
@@ -302,3 +304,83 @@ class HttpAgentAdapter:
             return
         req = {"mib": "0.1", "protocol": "mib-agent/0.1", "request_id": f"close:{run_id}", "run_id": run_id, "operation": "close", "body": {"reason": "run_complete"}}
         _check_response(self._request("close", req), req)
+
+
+class InMemoryAgentAdapter:
+    """Socket-free wire-compatible MIB Agent Adapter over an in-process AgentHost.
+
+    Exercises full JSON envelope serialization, response correlation, size bounds,
+    and cumulative cost snapshot capture without binding a TCP port, so protocol
+    tests remain runnable in socket-restricted sandboxes.
+    """
+
+    def __init__(self, host_or_factory) -> None:
+        from .protocol import AgentHost
+
+        self.host = host_or_factory if isinstance(host_or_factory, AgentHost) else AgentHost(host_or_factory)
+        self.cost_snapshots: list[dict[str, Any]] = []
+
+    def _rpc(self, request: dict[str, Any], identity_fields: tuple[str, ...] = IDENTITY_FIELDS) -> dict[str, Any]:
+        wire_in = json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(wire_in) > MAX_HTTP_RESPONSE_BYTES:
+            raise AgentTransportError(f"Agent request exceeded {MAX_HTTP_RESPONSE_BYTES} bytes")
+        resp = self.host.dispatch(json.loads(wire_in.decode("utf-8")))
+        wire_out = json.dumps(resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(wire_out) > MAX_HTTP_RESPONSE_BYTES:
+            raise AgentTransportError(f"Agent response exceeded {MAX_HTTP_RESPONSE_BYTES} bytes")
+        envelope = json.loads(wire_out.decode("utf-8"))
+        if isinstance(envelope, dict) and all(envelope.get(k) == request.get(k) for k in IDENTITY_FIELDS):
+            source = envelope.get("body") or envelope.get("extensions") or {}
+            if isinstance(source, dict) and "costs" in source:
+                self.cost_snapshots.append({
+                    "operation": request.get("operation"),
+                    "run_id": request.get("run_id"),
+                    "request_id": request.get("request_id"),
+                    "cost_scope": source.get("cost_scope"),
+                    "costs": source["costs"],
+                })
+        return _check_response(envelope, request, identity_fields)
+
+    def describe(self) -> dict[str, Any]:
+        req = {"mib": "0.1", "protocol": "mib-agent/0.1", "request_id": "describe", "run_id": "descriptor", "operation": "describe", "body": {}}
+        return self._rpc(req, PROTOCOL_IDENTITY_FIELDS)
+
+    def reset(self, *, run_id: str, seed, virtual_time: str | None) -> dict[str, Any]:
+        req = {"mib": "0.1", "protocol": "mib-agent/0.1", "request_id": f"reset:{run_id}", "run_id": run_id, "operation": "reset", "virtual_time": virtual_time, "body": {"mode": "fresh", "seed": seed, "virtual_time": virtual_time}}
+        return self._rpc(req)
+
+    def observe(self, *, run_id: str, request_id: str, observation: Observation) -> dict[str, Any]:
+        req = {"mib": "0.1", "protocol": "mib-agent/0.1", "request_id": request_id, "run_id": run_id, "operation": "observe", "virtual_time": observation.virtual_time, "body": {"observation": asdict(observation)}}
+        return self._rpc(req)
+
+    def respond(self, *, run_id: str, request_id: str, interaction_id: str, input_data: dict[str, Any], virtual_time: str | None) -> AgentOutput:
+        req = {"mib": "0.1", "protocol": "mib-agent/0.1", "request_id": request_id, "run_id": run_id, "operation": "respond", "virtual_time": virtual_time, "body": {"interaction_id": interaction_id, "input": input_data}}
+        body = self._rpc(req)
+        return AgentOutput(**body["output"])
+
+    def act(self, *, run_id: str, request_id: str, task_id: str, goal: str | None, constraints: list[str], tools: list[dict[str, Any]], continuation: bool, virtual_time: str | None) -> ActStep:
+        req = {"mib": "0.1", "protocol": "mib-agent/0.1", "request_id": request_id, "run_id": run_id, "operation": "act", "virtual_time": virtual_time, "body": {"task_id": task_id, "goal": goal, "constraints": constraints, "tools": tools, "continuation": continuation}}
+        body = self._rpc(req)
+        return ActStep(**body["result"])
+
+    def _lifecycle(self, operation: str, *, run_id: str, request_id: str, virtual_time: str | None, **body) -> dict[str, Any]:
+        req = {"mib": "0.1", "protocol": "mib-agent/0.1", "request_id": request_id, "run_id": run_id, "operation": operation, "virtual_time": virtual_time, "body": body}
+        return self._rpc(req)
+
+    def maintain(self, *, run_id: str, request_id: str, budget: str | None = None, virtual_time: str | None = None) -> dict[str, Any]:
+        return self._lifecycle("maintain", run_id=run_id, request_id=request_id, virtual_time=virtual_time, budget=budget)
+
+    def learning_audit(self, *, run_id: str, request_id: str) -> dict[str, Any]:
+        return self._lifecycle("learning_audit", run_id=run_id, request_id=request_id, virtual_time=None)
+
+    def session_boundary(self, *, run_id: str, request_id: str, virtual_time: str | None = None) -> dict[str, Any]:
+        return self._lifecycle("session_boundary", run_id=run_id, request_id=request_id, virtual_time=virtual_time)
+
+    def restore(self, *, run_id: str, request_id: str, state: str, virtual_time: str | None = None) -> dict[str, Any]:
+        return self._lifecycle("restore", run_id=run_id, request_id=request_id, virtual_time=virtual_time, state=state)
+
+    def close(self, *, run_id: str | None = None) -> None:
+        if not run_id:
+            return
+        req = {"mib": "0.1", "protocol": "mib-agent/0.1", "request_id": f"close:{run_id}", "run_id": run_id, "operation": "close", "body": {"reason": "run_complete"}}
+        self._rpc(req)

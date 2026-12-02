@@ -14,11 +14,13 @@ from mib_runner.model_clients import ModelCompletion
 from mib_runner.same_model_agent import InvocationRecorder, SameModelAgent
 from mib_runner.types import Observation
 from mib_runner.report import verify_score
-from paths import BASE, DEV_PACK, SCENARIO_SCHEMA_PATH
+from paths import BASE, DEV_PACK, SCENARIO_SCHEMA_PATH, TCP_BIND_AVAILABLE, TCP_BIND_REASON
 
 
 @pytest.fixture
 def server():
+    if not TCP_BIND_AVAILABLE:
+        pytest.skip(TCP_BIND_REASON)
     state = {'requests': [], 'runs': {}, 'reject': None, 'mismatch': False, 'oversize': False}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_): pass

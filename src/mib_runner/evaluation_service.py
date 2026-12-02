@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import secrets
+import threading
 import traceback
 import uuid
 from dataclasses import dataclass
@@ -17,10 +20,25 @@ from .capability import render_capability_card
 from .hidden import HiddenEvalStore, redact_report_for_public
 from .leaderboard import compare_results, leaderboard as build_leaderboard, result_family
 from .report import validate_report, verify_score
-from .service_db import ServiceDB, utc_now
-from .service_signing import derive_key, derive_ed25519_private_key, digest_json, sha256_hex, sign_json_ed25519, verify_json_ed25519, public_key_b64, key_id_from_public_b64
+from .service_db import DEFAULT_LEASE_SECONDS, ServiceDB, utc_now
+from .service_signing import (
+    derive_ed25519_private_key,
+    derive_key,
+    digest_json,
+    issue_scoped_token,
+    key_id_from_public_b64,
+    public_key_b64,
+    sha256_hex,
+    sign_json_ed25519,
+    verify_json_ed25519,
+    verify_scoped_token,
+)
 from .submission import build_submission_runtime, load_submission_spec
 from .validation import load_json
+
+MAX_BUNDLE_BYTES = 2 * 1024 * 1024
+MAX_BUNDLE_FILES = 64
+_SAFE_SUBMISSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 class ServiceConfigError(ValueError): pass
@@ -96,11 +114,23 @@ class EvaluationService:
         self.eval_key=derive_key(self.root_secret,"evaluation")
         self.job_key=derive_ed25519_private_key(self.root_secret,"job-manifest")
         self.result_key=derive_ed25519_private_key(self.root_secret,"result-attestation")
+        self.token_key=derive_ed25519_private_key(self.root_secret,"api-token")
         self.redaction_key=derive_key(self.root_secret,"public-redaction")
 
     def api_token(self) -> str | None:
         """Bearer token required by mutating HTTP endpoints, if configured."""
         return os.environ.get(self.config.api_token_env) or None
+
+    def issue_api_token(self, *, subject: str, scopes: list[str] | set[str], ttl_seconds: int = 3600) -> str:
+        """Issue a short-lived Ed25519-signed scoped credential for the HTTP API."""
+        return issue_scoped_token(self.token_key, subject=subject, scopes=scopes, ttl_seconds=ttl_seconds)
+
+    def verify_api_token(self, token: str, *, required_scope: str | None = None) -> dict[str, Any] | None:
+        return verify_scoped_token(
+            token,
+            expected_public_key=public_key_b64(self.token_key),
+            required_scope=required_scope,
+        )
 
     def _resolve_spec_path(self, spec_path: str | Path) -> Path:
         p=Path(spec_path).resolve()
@@ -117,8 +147,83 @@ class EvaluationService:
                 "job_signing":{"scheme":"ed25519","public_key":job_pub,"key_id":key_id_from_public_b64(job_pub)},
                 "result_signing":{"scheme":"ed25519","public_key":result_pub,"key_id":key_id_from_public_b64(result_pub)}}
 
-    def register_submission(self, spec_path: str | Path, *, display_name: str | None=None, owner: str|None=None, track: str="integrated_agent", smoke_test: bool=True) -> dict[str,Any]:
-        p=self._resolve_spec_path(spec_path); spec=load_submission_spec(p)
+    def register_submission_bundle(
+        self,
+        bundle: dict[str, Any],
+        *,
+        display_name: str | None = None,
+        owner: str | None = None,
+        track: str = "integrated_agent",
+        smoke_test: bool = True,
+    ) -> dict[str, Any]:
+        """Register a self-contained uploaded submission bundle safely under artifact_root.
+
+        Unlike local ``spec_path`` registration, every staged file comes from the
+        uploaded bundle itself and is confined inside an evaluator-controlled
+        directory, preventing arbitrary server-side file disclosure.
+        """
+        if not isinstance(bundle, dict) or not isinstance(bundle.get("spec"), dict):
+            raise ValueError("submission bundle requires object field 'spec'")
+        spec = {k: v for k, v in bundle["spec"].items() if not str(k).startswith("_")}
+        sid = str(spec.get("id") or "")
+        if not _SAFE_SUBMISSION_ID.fullmatch(sid):
+            raise ValueError(f"invalid submission id in bundle: {sid!r}")
+        for row in spec.get("stage") or []:
+            src = str((row or {}).get("source") or "")
+            if os.path.isabs(src) or Path(src).is_absolute() or ".." in Path(src).parts:
+                raise ValueError(f"bundle stage source must be relative inside bundle: {src!r}")
+        schema = load_json(self.config.submission_schema)
+        jsonschema.Draft202012Validator(schema).validate(spec)
+
+        files = bundle.get("files") or {}
+        if not isinstance(files, dict):
+            raise ValueError("bundle 'files' must map relative paths to contents")
+        if len(files) > MAX_BUNDLE_FILES:
+            raise ValueError(f"bundle exceeds max file count ({MAX_BUNDLE_FILES})")
+
+        bundle_digest = digest_json({"spec": spec, "files": sorted(files.keys())}).split(":", 1)[1][:16]
+        bundle_dir = (self.config.artifact_root / "submission_bundles" / sid / bundle_digest).resolve()
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        total_bytes = 0
+        for rel, entry in files.items():
+            rel_str = str(rel)
+            if not rel_str or os.path.isabs(rel_str) or Path(rel_str).is_absolute() or ".." in Path(rel_str).parts:
+                raise ValueError(f"invalid relative bundle file path: {rel_str!r}")
+            target = (bundle_dir / rel_str).resolve()
+            if target == bundle_dir or bundle_dir not in target.parents:
+                raise ValueError(f"bundle file escapes bundle directory: {rel_str!r}")
+            if isinstance(entry, str):
+                raw_bytes = entry.encode("utf-8")
+            elif isinstance(entry, dict) and entry.get("encoding") == "base64" and isinstance(entry.get("content"), str):
+                raw_bytes = base64.b64decode(entry["content"].encode("ascii"), validate=True)
+            else:
+                raise ValueError(f"unsupported bundle file encoding for {rel_str!r}")
+            total_bytes += len(raw_bytes)
+            if total_bytes > MAX_BUNDLE_BYTES:
+                raise ValueError(f"bundle payload exceeds {MAX_BUNDLE_BYTES} bytes")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw_bytes)
+
+        spec_file = bundle_dir / "submission.json"
+        spec_file.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return self._register_resolved_submission(
+            spec_file,
+            display_name=display_name,
+            owner=owner,
+            track=track,
+            smoke_test=smoke_test,
+        )
+
+    def _register_resolved_submission(
+        self,
+        p: Path,
+        *,
+        display_name: str | None = None,
+        owner: str | None = None,
+        track: str = "integrated_agent",
+        smoke_test: bool = True,
+    ) -> dict[str, Any]:
+        spec=load_submission_spec(p)
         schema=load_json(self.config.submission_schema); clean={k:v for k,v in spec.items() if not k.startswith("_")}
         jsonschema.Draft202012Validator(schema).validate(clean)
         desc=None
@@ -139,6 +244,10 @@ class EvaluationService:
         row={"id":spec["id"],"display_name":display_name or spec.get("display_name") or spec["id"],"owner":owner,"track":track,
              "spec_path":str(p),"spec_digest":digest_json(clean),"status":"accepted","descriptor":desc}
         self.db.upsert_submission(row); return self.db.submission(spec["id"])
+
+    def register_submission(self, spec_path: str | Path, *, display_name: str | None=None, owner: str|None=None, track: str="integrated_agent", smoke_test: bool=True) -> dict[str,Any]:
+        p=self._resolve_spec_path(spec_path)
+        return self._register_resolved_submission(p, display_name=display_name, owner=owner, track=track, smoke_test=smoke_test)
 
     def register_cycle(self, cycle_id: str, *, store_path: str|Path, profile_path: str|Path, activate: bool=False) -> dict[str,Any]:
         store_path=Path(store_path).resolve(); profile_path=Path(profile_path).resolve(); store=HiddenEvalStore(store_path); profile=load_json(profile_path)
@@ -257,11 +366,29 @@ class EvaluationService:
             raise RuntimeError(f"backend {job['backend']} is declared but not executable in the M5 reference environment")
         return self._execute_local_namespace(job)
 
-    def worker_once(self, *, backend: str | None = None)->dict[str,Any]:
+    def worker_once(
+        self,
+        *,
+        backend: str | None = None,
+        worker_id: str | None = None,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    )->dict[str,Any]:
         worker_backend=backend or self.config.backend
-        job=self.db.claim_next_job(worker_backend)
+        wid=worker_id or f"worker_{uuid.uuid4().hex[:12]}"
+        job=self.db.claim_next_job(worker_backend, worker_id=wid, lease_seconds=lease_seconds)
         if not job:return {"status":"idle","backend":worker_backend}
         started=utc_now()
+        stop_heartbeat = threading.Event()
+        heartbeat_interval = max(1.0, float(lease_seconds) / 3.0)
+        def _heartbeat() -> None:
+            while not stop_heartbeat.wait(heartbeat_interval):
+                try:
+                    if not self.db.renew_job_lease(job["id"], worker_id=wid, lease_seconds=lease_seconds):
+                        return
+                except Exception:
+                    return
+        hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+        hb_thread.start()
         try:
             execution=self.execute_claimed_job(job); rid="result_"+uuid.uuid4().hex[:20]; outdir=self.config.artifact_root/job["id"]; outdir.mkdir(parents=True,exist_ok=True)
             internal_path=outdir/"internal.report.json"; public_path=outdir/"public.report.json"; card_path=outdir/"capability-card.md"
@@ -286,6 +413,9 @@ class EvaluationService:
         except Exception as exc:
             self.db.finish_job(job["id"],error="".join(traceback.format_exception_only(type(exc),exc)).strip())
             return {"status":"failed","job_id":job["id"],"error":repr(exc)}
+        finally:
+            stop_heartbeat.set()
+            hb_thread.join(timeout=2.0)
 
     def verify_result_attestation(self,result_id:str)->dict[str,Any]:
         row=self.db.result(result_id)

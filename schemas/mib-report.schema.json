@@ -168,6 +168,10 @@
                 "n": {
                   "type": "integer"
                 },
+                "interference_words": {
+                  "type": "number",
+                  "minimum": 0
+                },
                 "interference_tokens": {
                   "type": "number",
                   "minimum": 0
@@ -346,6 +350,14 @@
                   "object",
                   "null"
                 ]
+              },
+              "p_value": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 1
               }
             }
           }
@@ -362,6 +374,18 @@
         "content_following_effect": {
           "type": [
             "number",
+            "null"
+          ]
+        },
+        "inference_method": {
+          "type": "string"
+        },
+        "gate_scope": {
+          "type": "string"
+        },
+        "pooled": {
+          "type": [
+            "object",
             "null"
           ]
         }
@@ -945,6 +969,7 @@
             "full_context",
             "custom",
             "counterfactual_content",
+            "counterfactual_policy",
             "no_maintenance",
             "negative_transfer_control"
           ]
@@ -1175,6 +1200,7 @@
             "full_context",
             "custom",
             "counterfactual_content",
+            "counterfactual_policy",
             "no_maintenance",
             "negative_transfer_control"
           ]
@@ -1498,6 +1524,7 @@
               "full_context",
               "custom",
               "counterfactual_content",
+              "counterfactual_policy",
               "no_maintenance",
               "negative_transfer_control"
             ]
@@ -1527,6 +1554,10 @@
           "minimum": 0
         },
         "interference_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "interference_words": {
           "type": "integer",
           "minimum": 0
         },
@@ -2066,6 +2097,7 @@
             "full_context",
             "custom",
             "counterfactual_content",
+            "counterfactual_policy",
             "no_maintenance",
             "negative_transfer_control"
           ]
@@ -2083,6 +2115,7 @@
             "full_context",
             "custom",
             "counterfactual_content",
+            "counterfactual_policy",
             "no_maintenance",
             "negative_transfer_control"
           ]
@@ -2432,6 +2465,32 @@
         "maintenance_cost_usd": {
           "type": "number",
           "minimum": 0
+        },
+        "uncached_input_tokens": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cached_input_tokens": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cache_creation_input_tokens": {
+          "type": "number",
+          "minimum": 0
+        },
+        "reasoning_tokens": {
+          "type": "number",
+          "minimum": 0
+        },
+        "visible_output_tokens": {
+          "type": "number",
+          "minimum": 0
+        },
+        "token_breakdown": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["number", "null"]
+          }
         },
         "participant_reported": {
           "type": "object",

@@ -4,7 +4,10 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import pytest
+
 from mib_runner.model_clients import HttpJsonModelClient
+from paths import TCP_BIND_AVAILABLE, TCP_BIND_REASON
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -27,6 +30,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+@pytest.mark.skipif(not TCP_BIND_AVAILABLE, reason=TCP_BIND_REASON)
 def test_http_json_model_contract_is_stateless_request_shape():
     Handler.seen = []
     server = HTTPServer(('127.0.0.1', 0), Handler)

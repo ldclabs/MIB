@@ -38,6 +38,9 @@ jobs:
       - name: Run the test suite
         run: PYTHONPATH=src python -m pytest tests -q
 
+      - name: Check EN/CN documentation sync
+        run: python tools/check-doc-sync.py
+
       # Data regressions are as damaging as code regressions: a Scenario that no
       # longer satisfies the Scenario schema cannot be run or scored.
       - name: Validate every Scenario against the Scenario schema

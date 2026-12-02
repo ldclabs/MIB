@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/harness/MIB-v0.5-Review-Resolution.md sha256=d670aecd86ec20b02abcb1d7ca31e8d380a36f337ece175079024da1621f0422 -->
 # 2026-09-23 第二轮设计审查实施台账
 
 实施版本 **0.14.3**，Core 度量版本 **0.5.0**，题库报告 **0.6.0**。Core 开发 Profile 为 **0.5.0**；Mechanism Challenges 和 Brain 产品回归 Profile 以及产品程序为 **0.2.0**（因为共享生成器变更了它们的实例）。场景格式保持为 **0.2**。内存后端报告、纵向度量及内嵌的原生工作流契约保持不变。
@@ -76,6 +77,24 @@ macOS 验证结果：**539 passed, 8 skipped**；其中五项跳过需要评测�
 - 0.14.3 的精简记录覆盖十组无模型工程评测。零记忆对照完整执行，覆盖率为 100%，探针执行错误数为零。历史报告保留各自的源码标识。
 
 在 macOS 上，Python 3.10、3.11、3.12、3.13 和 3.14 分别完成了全量测试，每个版本均为 566 项通过、8 项跳过。其中 5 项需要评测方私有题库，3 项需要 Linux 命名空间。覆盖 42 个校准单元的同模型测试桩报告通过聚合核验和公平性审计。达到完整准入门槛的单元为 0 个，发布资格为 false。
+
+## 实现 0.15.0（全面源码审查修复与架构演进）
+
+实现版本 **0.15.0** 一次性修复 7 项源码级缺陷（P0×2、P1×4、P2×1），完成 4 项协议/评测科学升级与 4 项运行器/SDK/文档治理重构：
+
+| 类别 | 0.15.0 落地改动 |
+| --- | --- |
+| P0 策略孪生 CFE | 在 `runner.py`、`dependence.py`、`scoring.py` 与 `schemas/mib-report.schema.json` 中统一放行 `{"counterfactual_content", "counterfactual_policy"}`。 |
+| P0 重试公平性 | `model_clients.py` 增加 HTTP 429/502/503/504 指数退避重试；`SameModelAgent` 与 `same_model_calibration.py` 分离 `recovered_retries` 与 `terminal_errors`，新增跨臂 `retry_rate_balanced` 检查。 |
+| P1 评估器鲁棒性 | 导出 `STRUCTURED_ANSWER_JSON_SCHEMA`、`REMINDER_ENVELOPE_JSON_SCHEMA` 及 `structured_output_mode`；安全剥离单句肯定前缀（严拒否定/析取/枚举）并支持有限受控纯文本提醒同义句式。 |
+| P1 宿主与服务端防护 | `AgentHost` 新增单调时钟 TTL 清理与 `max_active_sessions` 上限；`server.py` 在读体前强制校验 `MAX_HTTP_REQUEST_BYTES`（超限 HTTP 413）。 |
+| P1 沙箱安全与物理内存 | 新增 `bwrap` 白名单挂载、Rootless OCI 命令构建、加固 `unshare --pid --ipc --fork --mount-proc` 与 cgroups v2 `MemoryMax`，避免 `RLIMIT_AS` 误杀 V8/JVM/Go/Rust。 |
+| P1 评测服务加固 | SQLite `WAL` + `busy_timeout=5000`、原子租约与心跳续期、`POST /submissions` 自包含 Bundle 上传与 Ed25519 作用域令牌（`mibtok_v1`）。 |
+| P2 无套接字测试 | 新增 `InMemoryAgentAdapter`、`invoke_http_handler` 及 `TCP_BIND_AVAILABLE` 端口探测与优雅跳过。 |
+| 评测科学升级 | 新增 `stratified_paired_permutation` 与 `hierarchical_beta_binomial` + `pooled_with_positive_dimensions` 门控及 12 种子冻结候选 `MIB-Core-0.2-Frozen-Candidate.json`（`official: false`）；统一 `o200k_base` 分词器（`tokenizer.py`）与 `interference_words` 迁移；扩展私有 `surface_bank` 覆盖承诺/自我准则/工作流简报并新增受控多轮 `discourse_mode`（`coreference`/`meeting_notes`）；拆分缓存与推理 Token 遥测。 |
+| 架构演进与 SDK | 演进 `mib-memory-backend/0.2`（`attention`、`expand`、`export_state`、`restore`、`limit_tokens`、`attention_gated_observe`、有界多跳只读记忆工具、`persisted_state`）；抽象共享 `CheckpointStore` 与 `--max-concurrency`/`--checkpoint`/`--resume`；抽取 `EpisodeRunner`、收敛 `execute_plan()`、隔离 `legacy/` 包；提供 Python/TypeScript SDK 与 CI 双语同步检查（`tools/check-doc-sync.py`）。 |
+
+**尚未完成的实证工作（明确不宣称已完成）：** 真实多模型同模型校准（有预算 pilot 与 12 种子冻结候选）、外部记忆框架（Mem0、Zep、Letta、LangMem、Anda Brain）在 Track A `mib-memory-backend/0.2` 上的实跑对比、独立私有措辞库实测与 P6 生产级长期学习接线仍须在配置真实模型端点与授权预算后执行。
 
 ## 复现命令
 

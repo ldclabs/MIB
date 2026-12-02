@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/MIB-v0.1-Test-Plan.md sha256=02dd79e2b345c63040726dd37c937d3d3537d142c9f6e0ecc8ccec36d6d657df -->
 # MIB v0.1 测试与校准计划
 
 ## 记忆智能基准的首个可执行评测 Profile

@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-
 from .util import utc_now  # noqa: E402
+
+DEFAULT_LEASE_SECONDS = 300
+DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
 DDL = """
@@ -50,9 +52,14 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at TEXT,
     completed_at TEXT,
     result_id TEXT,
-    error TEXT
+    error TEXT,
+    lease_owner TEXT,
+    lease_expires_at TEXT,
+    heartbeat_at TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_lease ON jobs(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_submission_cycle ON jobs(submission_id, cycle_id);
 CREATE TABLE IF NOT EXISTS results (
     id TEXT PRIMARY KEY,
@@ -76,22 +83,34 @@ CREATE INDEX IF NOT EXISTS idx_results_cycle_score ON results(cycle_id, score DE
 
 
 class ServiceDB:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> None:
         self.path = Path(path)
+        self.busy_timeout_ms = max(100, int(busy_timeout_ms))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as con:
             con.executescript(DDL)
-            # Additive migration: a store registered before transfer diagnostics
-            # existed keeps working, and gains the column on next open.
+            # Additive migrations for existing databases.
             columns = {r["name"] for r in con.execute("PRAGMA table_info(cycles)")}
             if "transfer_digest" not in columns:
                 con.execute("ALTER TABLE cycles ADD COLUMN transfer_digest TEXT")
+            job_cols = {r["name"] for r in con.execute("PRAGMA table_info(jobs)")}
+            for col, ddl in (
+                ("lease_owner", "TEXT"),
+                ("lease_expires_at", "TEXT"),
+                ("heartbeat_at", "TEXT"),
+                ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col not in job_cols:
+                    con.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status_lease ON jobs(status, lease_expires_at)")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        con = sqlite3.connect(self.path)
+        con = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1000.0)
         con.row_factory = sqlite3.Row
         try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
             con.execute("PRAGMA foreign_keys=ON")
             yield con
             con.commit()
@@ -181,34 +200,98 @@ class ServiceDB:
         with self.connect() as con:
             return [dict(r) for r in con.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,))]
 
-    def claim_next_job(self, backend: str | None = None) -> dict[str, Any] | None:
+    @staticmethod
+    def _lease_expiry(lease_seconds: int) -> tuple[str, str]:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat().replace("+00:00", "Z")
+        expires = (now_dt + timedelta(seconds=max(1, int(lease_seconds)))).isoformat().replace("+00:00", "Z")
+        return now, expires
+
+    def reclaim_expired_leases(self, *, now: str | None = None) -> int:
+        """Requeue running jobs whose worker heartbeat lease has expired."""
+        cutoff = now or utc_now()
         with self.connect() as con:
             con.execute("BEGIN IMMEDIATE")
+            cur = con.execute(
+                """UPDATE jobs
+                   SET status='queued', started_at=NULL, lease_owner=NULL, lease_expires_at=NULL, heartbeat_at=NULL
+                   WHERE status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?""",
+                (cutoff,),
+            )
+            return int(cur.rowcount)
+
+    def claim_next_job(
+        self,
+        backend: str | None = None,
+        *,
+        worker_id: str = "worker-default",
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    ) -> dict[str, Any] | None:
+        now, expires = self._lease_expiry(lease_seconds)
+        with self.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            # Atomically reclaim any expired zombie leases before claiming.
+            con.execute(
+                """UPDATE jobs
+                   SET status='queued', started_at=NULL, lease_owner=NULL, lease_expires_at=NULL, heartbeat_at=NULL
+                   WHERE status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?""",
+                (now,),
+            )
             if backend:
                 row = con.execute("SELECT * FROM jobs WHERE status='queued' AND backend=? ORDER BY created_at LIMIT 1", (backend,)).fetchone()
             else:
                 row = con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
             if not row:
                 return None
-            con.execute("UPDATE jobs SET status='running', started_at=? WHERE id=? AND status='queued'", (utc_now(), row["id"]))
+            con.execute(
+                """UPDATE jobs
+                   SET status='running', started_at=?, heartbeat_at=?, lease_owner=?, lease_expires_at=?,
+                       attempts=COALESCE(attempts, 0) + 1
+                   WHERE id=? AND status='queued'""",
+                (now, now, worker_id, expires, row["id"]),
+            )
             return dict(con.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
 
+    def renew_job_lease(
+        self,
+        jid: str,
+        *,
+        worker_id: str,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    ) -> bool:
+        """Extend the lease for an active job held by ``worker_id``."""
+        now, expires = self._lease_expiry(lease_seconds)
+        with self.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            cur = con.execute(
+                """UPDATE jobs
+                   SET heartbeat_at=?, lease_expires_at=?
+                   WHERE id=? AND status='running' AND lease_owner=?""",
+                (now, expires, jid, worker_id),
+            )
+            return cur.rowcount == 1
 
     def requeue_running_jobs(self) -> int:
-        """Administrative recovery for workers that died after claiming jobs.
-
-        M5 has no distributed lease/heartbeat yet; a service restart may call this
-        before starting workers. Production backends should replace this with a
-        lease expiry / heartbeat protocol.
-        """
+        """Administrative recovery for workers that died after claiming jobs."""
         with self.connect() as con:
-            cur=con.execute("UPDATE jobs SET status='queued', started_at=NULL, error=NULL WHERE status='running'")
+            cur = con.execute(
+                """UPDATE jobs
+                   SET status='queued', started_at=NULL, error=NULL,
+                       lease_owner=NULL, lease_expires_at=NULL, heartbeat_at=NULL
+                   WHERE status='running'"""
+            )
             return int(cur.rowcount)
 
     def finish_job(self, jid: str, *, result_id: str | None = None, error: str | None = None) -> None:
         status = "succeeded" if result_id else "failed"
         with self.connect() as con:
-            con.execute("UPDATE jobs SET status=?,completed_at=?,result_id=?,error=? WHERE id=?", (status, utc_now(), result_id, error, jid))
+            con.execute(
+                """UPDATE jobs
+                   SET status=?, completed_at=?, result_id=?, error=?,
+                       lease_owner=NULL, lease_expires_at=NULL
+                   WHERE id=?""",
+                (status, utc_now(), result_id, error, jid),
+            )
 
     def insert_result(self, row: dict[str, Any]) -> None:
         with self.connect() as con:

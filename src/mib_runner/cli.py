@@ -232,6 +232,9 @@ def cmd_benchmark(args) -> int:
         report, summary = run_generated_pack(
             profile=profile, schema=schema, agent_factory=factory, seeds=seeds, repetitions=repetitions,
             include_ablations=not args.full_only, bootstrap_resamples=boot, bootstrap_seed=args.bootstrap_seed,
+            max_concurrency=getattr(args, "max_concurrency", 1),
+            checkpoint_prefix=getattr(args, "checkpoint", None),
+            resume=bool(getattr(args, "resume", False)),
         )
     else:
         if not args.path:
@@ -248,6 +251,9 @@ def cmd_benchmark(args) -> int:
             bootstrap_resamples=boot,
             bootstrap_seed=args.bootstrap_seed,
             transfer_matrix=args.transfer_diagnostics,
+            max_concurrency=getattr(args, "max_concurrency", 1),
+            checkpoint_prefix=getattr(args, "checkpoint", None),
+            resume=bool(getattr(args, "resume", False)),
         )
     if report_schema:
         validate_report(report, report_schema)
@@ -578,6 +584,9 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--output-report")
     b.add_argument("--output-summary")
     b.add_argument("--card")
+    b.add_argument("--max-concurrency", type=int, default=1, help="Number of independent episode units to execute concurrently")
+    b.add_argument("--checkpoint", help="Durable checkpoint prefix (<prefix>.lock.json + <prefix>.units.jsonl)")
+    b.add_argument("--resume", action="store_true", help="Resume from an existing --checkpoint matching the execution lock")
     b.set_defaults(func=cmd_benchmark)
 
     g = sub.add_parser("generate", help="Materialize one generated Scenario Instance from a program")

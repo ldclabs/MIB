@@ -22,7 +22,7 @@ from mib_runner.server import make_http_handler
 from mib_runner.transports import HttpAgentAdapter
 from mib_runner.types import AgentOutput
 from mib_runner.validation import load_json, validate_scenario
-from paths import DEV_PACK, PROFILES, REPORT_SCHEMA_PATH, SCENARIO_SCHEMA_PATH, SCHEMAS
+from paths import DEV_PACK, PROFILES, REPORT_SCHEMA_PATH, SCENARIO_SCHEMA_PATH, SCHEMAS, TCP_BIND_AVAILABLE, TCP_BIND_REASON
 from test_evaluation_service import make_service
 
 SCHEMA = load_json(SCENARIO_SCHEMA_PATH)
@@ -107,6 +107,8 @@ def test_payload_reminders_work_through_runner_and_http(http, content_mode):
     if not http:
         assert _trigger_result(PayloadReminder, scenario)['score'] == float(content_mode != 'extra')
         return
+    if not TCP_BIND_AVAILABLE:
+        pytest.skip(TCP_BIND_REASON)
     server = ThreadingHTTPServer(('127.0.0.1', 0), make_http_handler(PayloadReminder))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

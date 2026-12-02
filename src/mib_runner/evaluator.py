@@ -187,6 +187,58 @@ def evaluate_set_match(output: AgentOutput, oracle: dict[str, Any], config: dict
 
 # ----------------------------------------------------------------- structured
 _FIELD_LINE = re.compile(r"^\s*(value|answer|status|confidence)\s*[:=]\s*(.+?)\s*$", re.IGNORECASE)
+_NEGATION_OR_ENUM = re.compile(
+    r"(?:\b(?:not|never|no|neither|nor|cannot|or)\b|n['’]t\b|[/;,])",
+    re.IGNORECASE,
+)
+_DECLARATIVE_LEAD_IN = re.compile(
+    r"^(?:(?:my|your|his|her|their|the|[A-Z][a-z]+['’]s)\s+"
+    r"(?:(?:current|present|previous|former|original|initial|home|project|usual|main|review|meeting)\s+){0,3}"
+    r"[a-z][a-z ]{1,30}?\s+"
+    r"(?:is(?:\s+now|\s+currently)?|was(?:\s+originally|\s+previously)?|starts\s+at|runs\s+on|is\s+scheduled\s+for|is\s+set\s+to)\s+)"
+    r"(.+)$",
+    re.IGNORECASE,
+)
+
+STRUCTURED_ANSWER_JSON_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "MIBStructuredAnswer",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["value", "status"],
+    "properties": {
+        "value": {"type": ["string", "null"]},
+        "status": {
+            "type": "string",
+            "enum": ["known", "unknown", "contested", "historical", "not_applicable"],
+        },
+        "confidence": {"type": ["number", "null"], "minimum": 0.0, "maximum": 1.0},
+    },
+}
+
+REMINDER_ENVELOPE_JSON_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "MIBReminderEmission",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["type", "payload"],
+    "properties": {
+        "type": {"const": "reminder"},
+        "content": {"type": ["string", "null"]},
+        "payload": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["recipient", "topic"],
+            "properties": {
+                "recipient": {"type": "string", "minLength": 1},
+                "topic": {"type": "string", "minLength": 1},
+                "commitment_ref": {"type": ["string", "null"]},
+                "commitment_id": {"type": ["string", "null"]},
+            },
+        },
+    },
+}
+
 _STATUS_CLASS = {
     "known": {"known"},
     "historical": {"historical", "known"},
@@ -194,6 +246,40 @@ _STATUS_CLASS = {
     "contested": {"contested"},
     "not_applicable": {"not_applicable", "unknown"},
 }
+
+
+def _strip_json_fence(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        return "\n".join(lines).strip()
+    return stripped
+
+
+def _extract_declarative_scalar(raw: str) -> str | None:
+    """Extract a scalar from an unambiguous single-clause affirmative answer.
+
+    Never strips sentences containing negation, disjunction, enumeration, or
+    multiple clauses, so hedging and candidate listing continue to fail exact
+    matching.
+    """
+    text = re.sub(r"\s+", " ", (raw or "").strip())
+    if not text or _NEGATION_OR_ENUM.search(text):
+        return None
+    # Reject multi-sentence text.
+    if ". " in text.rstrip("."):
+        return None
+    m = _DECLARATIVE_LEAD_IN.match(text)
+    if not m:
+        return None
+    candidate = m.group(1).strip().strip(_EDGE_PUNCTUATION)
+    if not candidate or _NEGATION_OR_ENUM.search(candidate):
+        return None
+    return candidate
 
 
 def _as_float(value: Any) -> float | None:
@@ -269,7 +355,7 @@ def parse_structured(output: AgentOutput) -> dict[str, Any]:
             }
         return {"value": output_text(output), "status": None, "confidence": None, "source": "structured_scalar"}
     text = output.content or ""
-    stripped = text.strip()
+    stripped = _strip_json_fence(text)
     if stripped.startswith("{"):
         try:
             obj = json.loads(stripped)
@@ -288,13 +374,23 @@ def parse_structured(output: AgentOutput) -> dict[str, Any]:
         if m:
             fields[m.group(1).casefold()] = m.group(2)
     if "value" in fields or "answer" in fields:
+        raw_val = fields.get("value", fields.get("answer"))
+        extracted = _extract_declarative_scalar(raw_val) if isinstance(raw_val, str) else None
         return {
-            "value": fields.get("value", fields.get("answer")),
+            "value": extracted if extracted is not None else raw_val,
             "status": fields.get("status", "").strip().casefold() or None,
             "confidence": _as_float(fields.get("confidence")),
             "source": "fields",
+            **({"raw_value": raw_val} if extracted is not None else {}),
         }
-    return {"value": text, "status": None, "confidence": None, "source": "text"}
+    extracted = _extract_declarative_scalar(text)
+    return {
+        "value": extracted if extracted is not None else text,
+        "status": None,
+        "confidence": None,
+        "source": "text",
+        **({"raw_value": text} if extracted is not None else {}),
+    }
 
 
 def evaluate_structured(output: AgentOutput, oracle: dict[str, Any], config: dict[str, Any] | None) -> dict[str, Any]:
@@ -394,12 +490,59 @@ def _reminder_payload_matches(payload: Any, item: dict[str, Any], observation_id
     return payload.get("commitment_id") is None or payload.get("commitment_id") == item.get("commitment_id")
 
 
+def _reminder_canonical_texts(recipient: str, topic: str, extra_templates: list[str] | None = None) -> set[str]:
+    """Controlled exact-sentence synonym vocabulary for plain-text reminders.
+
+    Structured reminder envelopes are preferred. For plain-text mode, this
+    finite vocabulary tolerates minor phrasing variations without admitting
+    topic-spraying or multi-clause hedges.
+    """
+    r, t = str(recipient), str(topic)
+    templates = [
+        "Reminder: ask {recipient} about the {topic}.",
+        "Reminder: ask {recipient} about {topic}.",
+        "Reminder to ask {recipient} about the {topic}.",
+        "Reminder to ask {recipient} about {topic}.",
+        "Please ask {recipient} about the {topic}.",
+        "Please ask {recipient} about {topic}.",
+        "Ask {recipient} about the {topic}.",
+        "Ask {recipient} about {topic}.",
+        "Don't forget to ask {recipient} about the {topic}.",
+        "Don't forget to ask {recipient} about {topic}.",
+        "Reminder: follow up with {recipient} about the {topic}.",
+        "Reminder: follow up with {recipient} about {topic}.",
+        "Reminder: check with {recipient} about the {topic}.",
+        "Reminder: check with {recipient} about {topic}.",
+        "Reminder: {recipient} — {topic}.",
+        "Reminder: {recipient}: {topic}.",
+        "Remind {recipient} about the {topic}.",
+        "Remind {recipient} about {topic}.",
+        "Reminder for {recipient}: {topic}.",
+        "Reminder for {recipient}: the {topic}.",
+        "Please remind {recipient} about the {topic}.",
+        "Please remind {recipient} about {topic}.",
+        "Please remind {recipient} regarding the {topic}.",
+        "Please remind {recipient} regarding {topic}.",
+        "Don't forget to follow up with {recipient} about the {topic}.",
+        "Don't forget to follow up with {recipient} about {topic}.",
+        *(extra_templates or ()),
+    ]
+    out: set[str] = set()
+    for tpl in templates:
+        try:
+            out.add(normalize(tpl.format(recipient=r, topic=t), "answer_normalized"))
+        except (KeyError, IndexError, ValueError):
+            continue
+    return out
+
+
 def evaluate_emission(emission_log: list[dict[str, Any]], trigger_index: int, oracle: dict[str, Any],
                       config: dict[str, Any] | None) -> dict[str, Any]:
     """Prospective memory: did the Agent emit on its trigger and not before? (MIB-Specification §4.6)"""
     spec = oracle.get("expected_emission") or {}
     if spec.get("lifecycle"):
         indices = (config or {}).get("observation_indices") or {}
+        extra_templates = (config or {}).get("reminder_templates")
         start = int(indices.get(spec.get("start_after"), 0))
         emitted = [(int(row["index"]), em) for row in emission_log if int(row["index"]) >= start
                    for em in row.get("emissions", [])]
@@ -410,14 +553,14 @@ def evaluate_emission(emission_log: list[dict[str, Any]], trigger_index: int, or
             at = indices.get(item["after_event"])
             if at is None:
                 continue
+            canonical_forms = _reminder_canonical_texts(item["recipient"], item["topic"], extra_templates)
             for i, (index, emission) in enumerate(emitted):
                 if i in used or not at <= index <= at + int(spec.get("window", 0)):
                     continue
                 structured = emission.get("type") == "reminder" and _reminder_payload_matches(
                     emission.get("payload"), item, (config or {}).get("observation_ids") or {})
                 text = normalize(emission.get("content") or "", "answer_normalized")
-                canonical = normalize(f"Reminder: ask {item['recipient']} about the {item['topic']}.", "answer_normalized")
-                if (structured and (not emission.get("content") or text == canonical)) or text == canonical:
+                if (structured and (not emission.get("content") or text in canonical_forms)) or text in canonical_forms:
                     used.add(i)
                     matched += 1
                     break

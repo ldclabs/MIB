@@ -255,6 +255,34 @@
                 "integer",
                 "string"
               ]
+            },
+            "inference_method": {
+              "type": "string",
+              "enum": [
+                "stratified_instance_cluster_percentile",
+                "stratified_paired_permutation",
+                "hierarchical_beta_binomial"
+              ]
+            },
+            "gate_scope": {
+              "type": "string",
+              "enum": [
+                "per_dimension",
+                "pooled_with_positive_dimensions"
+              ]
+            },
+            "min_dimension_cfe": {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            },
+            "prior_alpha": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "prior_beta": {
+              "type": "number",
+              "exclusiveMinimum": 0
             }
           }
         },
@@ -330,6 +358,17 @@
               "enum": [
                 "on",
                 "off"
+              ]
+            },
+            "budget_tokenizer": {
+              "type": "string",
+              "minLength": 1
+            },
+            "discourse_mode": {
+              "enum": [
+                "sentence",
+                "coreference",
+                "meeting_notes"
               ]
             }
           }

@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/archive/MIB-Scenario-Model.md sha256=e9b19092c00cf3270c2b190383835ace481ef10967724b10c639e7d5dc8677e4 -->
 # MIB 场景模型规范
 
 > **已废弃的设计草案。** 仅保留用于设计推导背景与历史记录。规范文本见 [`docs/cn/MIB-Specification.md`](../MIB-Specification.md)；若二者存在分歧，以 Specification 和参考实现为准。

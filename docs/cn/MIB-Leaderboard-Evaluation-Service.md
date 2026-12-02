@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/MIB-Leaderboard-Evaluation-Service.md sha256=24fddf34310bf7c0ee87365f1e024dcd689a5ba749099243c0f6498ad6468131 -->
 # MIB 排行榜与评测服务规范
 
 > 已针对实现版本 0.10.0 更新。外部 Agent 任务服务仅接收 Track B 提交；受控的 Track A 使用评测方掌控的同模型测试框架。生成的私有存储清单列出各程序（Programs）、参数、实例数、默认阶梯以及可选的程序级阶梯覆盖。其有效的程序级阶梯必须与评测 Profile、参数以及会话机制完全一致。执行过程还会验证实例的干扰计数以及完整的程序各阶梯档位覆盖。私有生成种子在 Agent reset 之前会被替换为带密钥的别名。任务签名还会额外绑定可执行 Python 源码摘要。
@@ -421,21 +422,22 @@ mib-service verify-attestation-file \
 
 ---
 
-## 16. 生产化演进规划
+## 16. 0.15.0 安全加固进展与剩余生产化事项
 
-当前原型在迈向大规模多租户生产环境时需增补：
+实现版本 **0.15.0** 已在参考评测服务与沙箱层落地以下工程加固：
+
+- **SQLite 并发与防僵尸租约**：`ServiceDB` 默认启用 `PRAGMA journal_mode=WAL` 与 `PRAGMA busy_timeout=5000`，为 `jobs` 表新增原子租约列（`lease_owner`、`lease_expires_at`、`heartbeat_at`、`attempts`），支持过期租约自动回收（`reclaim_expired_leases`）、`POST /jobs/<id>/heartbeat` 及 `worker_once` 后台心跳续期。
+- **细粒度 Ed25519 签名凭证与受控 Bundle 上传**：`service_signing` 支持签发带权限作用域的 Ed25519 令牌（`mibtok_v1.*`，作用域含 `submissions:write`、`jobs:write`、`worker:run`、`compare:run`、`admin`），同时兼容旧版静态 Bearer Token；`POST /submissions` 支持自包含 Bundle 上传，并在未显式配置 `submission_root` 时拒绝通过 HTTP 传入服务端本地 `spec_path`（返回 `403 local_path_forbidden`）。
+- **白名单沙箱与物理内存限制**：`sandbox.py` 新增 `bubblewrap`（`bwrap`）白名单根文件系统挂载、Rootless OCI（`podman`/`docker`，`--memory` 与 `--network=none`）、加固版 `unshare`（补齐 `--pid --ipc --fork --mount-proc`）以及 cgroups v2 物理内存限制（`systemd-run --user --scope -p MemoryMax=...`），避免 `RLIMIT_AS` 误杀 V8/Node.js、JVM、Go、Rust 等预留大虚拟地址空间的外部 Agent。
+
+面向大规模多租户生产环境仍需增补的部署事项：
 
 ```text
-多租户账号与鉴权体系
-云端对象存储（S3/GCS）集成
-KMS/HSM 密钥托管
-分布式 Worker 租约心跳与自动重试
-OCI 容器隔离后端落地
-MicroVM 微虚拟机硬隔离后端落地
-HTTP 提交的网络沙箱策略管控
-多节点分布式任务队列
-API 调用限流与提交配额
-官方规范场景包的签名分发
-公钥定期轮换机制
-面向公众的现代化排行榜 Web 前端
+云端对象存储（S3/GCS）与 CDN 集成
+KMS/HSM 密钥托管与公钥轮换策略
+MicroVM（Firecracker/Kata）微虚拟机隔离后端
+多节点分布式任务队列、API 限流与提交配额
+远端 HTTP 提交的网络出口策略管控
+官方规范场景包的签名发布流水线
+面向公众的排行榜 Web 前端
 ```

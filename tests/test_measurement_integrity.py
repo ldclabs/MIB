@@ -29,7 +29,7 @@ from mib_runner.transports import HttpAgentAdapter
 from mib_runner.types import AgentOutput
 from mib_runner.validation import load_json, validate_scenario
 from mib_runner.worldmodel import Assertion, Source, WorldModel
-from paths import PROFILES, REPORT_SCHEMA_PATH, SCENARIO_SCHEMA_PATH
+from paths import PROFILES, REPORT_SCHEMA_PATH, SCENARIO_SCHEMA_PATH, TCP_BIND_AVAILABLE, TCP_BIND_REASON
 
 PROFILE = load_json(PROFILES / 'MIB-Core-0.2-Dev.json')
 SCHEMA = load_json(SCENARIO_SCHEMA_PATH)
@@ -216,6 +216,7 @@ def test_wire_id_randomization_does_not_change_fixed_model_inputs_or_seeds():
     assert calls[0] == calls[1]
 
 
+@pytest.mark.skipif(not TCP_BIND_AVAILABLE, reason=TCP_BIND_REASON)
 def test_http_maintenance_and_session_boundary_reach_the_agent():
     calls = []
     class Lifecycle(StructuredMemoryAgent):

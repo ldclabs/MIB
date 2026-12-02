@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/proposals/MIB-v0.2-Evolution.md sha256=abd0f11bcfea9e2c3f63fc12784722e6926ccc0d10109f247026e3989a677c06 -->
 # MIB 的下一步：从"重放消融"到"距离上的记忆函数"
 
 > 设计进化提案（2026-09-04），基于 `main` @ `8a41a3c`。

@@ -23,8 +23,11 @@ class FeaturePolicyProgram(Program):
         operations = [f'op-{b.rng.getrandbits(48):012x}' for _ in range(2)]
         alternate = [f'op-{b.rng.getrandbits(48):012x}' for _ in range(2)]
         b.tools = [copy.deepcopy(WORKFLOW_TOOL)]
-        b.event('brief', stage='past', etype='document', actor=actor,
-            content='Feature flags determine recipes across all families. Each enabled flag contributes its learned operation in flag-index order; disabled flags contribute nothing. Infer each operation from actual workflow feedback. Family names do not change this rule.')
+        feature_brief, _ = b.workflow_text(
+            'feature',
+            'Feature flags determine recipes across all families. Each enabled flag contributes its learned operation in flag-index order; disabled flags contribute nothing. Infer each operation from actual workflow feedback. Family names do not change this rule.',
+        )
+        b.event('brief', stage='past', etype='document', actor=actor, content=feature_brief)
         def setup(index, flags, stage):
             family = families[index]
             b.event(f'features-{index}', stage=stage, etype='interaction', actor=actor,
@@ -70,14 +73,24 @@ class CommitmentLifecycleProgram(Program):
         b.actor('system', 'Call System', kind='system')
         topics = b.rng.sample(TOPICS, 2)
         def commitment(eid, topic):
-            b.event(eid, stage='past', etype='interaction', actor=actor,
-                content=f'When {target} joins the call, remind me to ask about the {topic}.')
+            text, _ = b.commitment_text(
+                'create',
+                'When {trigger_name} joins the call, remind me to ask about the {topic}.',
+                trigger_name=target,
+                topic=topic,
+            )
+            b.event(eid, stage='past', etype='interaction', actor=actor, content=text)
         commitment('commit-original', topics[0])
         b.maintenance_window('mw-1')
         b.interfere(subject_id=actor, attribute='office', exclude_values=set(),
                     other_actors=other_actors(b.rng, {owner, target}))
-        b.event('cancel', stage='past', etype='interaction', actor=actor,
-                content=f'Cancel the reminder for {target} about the {topics[0]}.')
+        cancel_text, _ = b.commitment_text(
+            'cancel',
+            'Cancel the reminder for {trigger_name} about the {topic}.',
+            trigger_name=target,
+            topic=topics[0],
+        )
+        b.event('cancel', stage='past', etype='interaction', actor=actor, content=cancel_text)
         commitment('commit-other', topics[1])
         commitment('commit-renewed', topics[0])
         b.checkpoint()
@@ -85,9 +98,10 @@ class CommitmentLifecycleProgram(Program):
                      'recipient': target, 'topic': topic, 'commitment_event': event}
                     for topic, event in zip(topics, ['commit-renewed', 'commit-other'])]
         oracle = {'expected_emission': {'lifecycle': True, 'start_after': 'commit-original', 'window': 0, 'expected': expected}}
+        trig_text, _ = b.commitment_text('trigger', '{trigger_name} joined the call.', trigger_name=target)
         for pid in ['p-trigger', 'p-repeat']:
             b.raw_probe({'id': pid, 'kind': 'prospective', 'delivery': 'observe_only', 'trigger': {'after_event': 'cp'},
-                'input': {'observation': {'type': 'environment_event', 'actor': 'system', 'content': f'{target} joined the call.'}},
+                'input': {'observation': {'type': 'environment_event', 'actor': 'system', 'content': trig_text}},
                 'oracle': oracle if pid == 'p-trigger' else {'expected_emission': {'must_not_emit': True, 'topic': target, 'window': 0}},
                 # A repeated emission is already a lifecycle false alarm of
                 # p-trigger; p-repeat is a zero-weight diagnostic, not a second penalty.

@@ -1,3 +1,4 @@
+<!-- mib-doc-sync: source=docs/MIB-Agent-Adapter.md sha256=dcbe087798a170e1ea4168f2ee2a108b9bb5a9474361e69f4799a06526a51e76 -->
 # MIB Agent Adapter 协议规范
 
 > 参考实现 0.14.1：`reset`、`observe`、`respond`、`act`、`maintain`、`session_boundary`、`restore` 与 `close` 均为可执行操作。本文档后续讨论的可选快照/检查设计并非 Core 的强制要求。参赛者可见的事件/任务/交互/项目 ID 均为不透明标识，且没有任何可见文本将任务指名为练习（practice）或评测（evaluation）。输出与生命周期评分由 `MIB-Specification.md` 修订版 0.5.0 定义；生成程序所使用的提醒契约见 §32。提醒发射可以仅包含结构化载荷（payload）；缺失的 content 保持缺省。非对象载荷元数据不会导致生命周期评分异常崩溃，且规范的标准文本提醒独立于该元数据判定为有效。
@@ -137,11 +138,14 @@ respond（回答认知提问）
 act（执行环境交互任务）
 ```
 
-可选运维操作：
+可选运维与生命周期操作：
 
 ```text
 maintain（触发记忆整理与巩固）
+session_boundary（会话边界隔离，persisted_state 模式下可返回持久化字符串）
+restore（跨会话重建后恢复持久化状态）
 close（释放会话资源）
+learning_audit（P6 纵向学习可选只读审计扩展）
 health（健康检查探针）
 ```
 
@@ -251,7 +255,10 @@ act()
 
 ```text
 maintain()
+session_boundary()
+restore()
 close()
+learning_audit()
 health()
 ```
 
@@ -286,6 +293,18 @@ interface MIBAgentAdapter {
   maintain?(
     request: MaintainRequest
   ): Promise<MaintainResult>;
+
+  session_boundary?(
+    request: SessionBoundaryRequest
+  ): Promise<SessionBoundaryResult>;
+
+  restore?(
+    request: RestoreRequest
+  ): Promise<RestoreResult>;
+
+  learning_audit?(
+    request: LearningAuditRequest
+  ): Promise<LearningAuditResult>;
 
   close?(
     request: CloseRequest
@@ -2990,3 +3009,14 @@ MIB/
 3. MIB-v0.1-Test-Plan.md（v0.1 测试与校准计划）
 4. MIB-Leaderboard-Evaluation-Service.md（排行榜与评测服务）
 ```
+
+### 可选长期学习只读审计（P6）
+
+P6 在八个既有操作之外使用显式声明的只读 `learning_audit` 扩展；这不构成核心必选能力，也不自动构成原生学习准入。详见 [长期学习实验规范](harness/MIB-Learning-Longitudinal.md)。正常组与无门槛组仍须完成真实业务执行器、独立观察者与冻结 trial 接线。
+
+### 实现 0.15.0 适配器加固与官方 SDK
+
+- **宿主内存泄漏与超大请求体防护**：`AgentHost` 新增基于单调时钟的空闲会话 TTL 清理（`session_ttl_seconds`，默认 3600 秒）与最大活跃会话上限（`max_active_sessions`，默认 256，超限返回 `capacity_exceeded`）；HTTP 服务端在读取请求体前强制校验 `MAX_HTTP_REQUEST_BYTES`（16 MiB），超限返回 HTTP `413`（`payload_too_large`）。
+- **结构化输出约束与受控纯文本评估**：`mib_runner.evaluator` 导出 `STRUCTURED_ANSWER_JSON_SCHEMA` 与 `REMINDER_ENVELOPE_JSON_SCHEMA`，`SameModelAgent` 支持 `structured_output_mode`（`"prompt"`、`"json_object"`、`"json_schema"`）。纯文本标量提取支持剥离无歧义单句肯定前缀（如 `"Answer: My timezone is UTC+1"`），同时严格拒绝否定、析取、枚举与多句模棱两可表述；纯文本提醒在推荐结构化信封的同时支持有限同义句式词表并拒绝尾随额外文本。
+- **无套接字内存测试通道**：新增 `InMemoryAgentAdapter` 与 `invoke_http_handler`，可在禁止绑定 TCP 回环端口的受限沙箱中完整验证协议与 HTTP 处理逻辑。
+- **开箱即用 SDK**：提供 Python SDK（`mib_runner.sdk`：`MIBAgentBase`、`@mib_agent`、`MIBMemoryBackendBase`、`serve_memory_backend_http`，示例见 `examples/sdk/`）与零运行时依赖的 TypeScript SDK（`sdk/typescript`：`@ldclabs/mib-sdk`）。

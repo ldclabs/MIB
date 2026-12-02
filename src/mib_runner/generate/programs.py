@@ -255,33 +255,60 @@ class ProspectiveProgram(Program):
         b.world_state["deployment"]["migration_applied"] = True
         tools = [f"deployment.{op['name']}" for op in DEPLOYMENT_TOOL["operations"]]
         commitment_template = rng.choice(COMMITMENT_TEMPLATES)
+        commit_text, commit_bank_idx = b.commitment_text(
+            "create", commitment_template, trigger_name=tname, topic=topic
+        )
         b.event("e-commit", stage="past", etype="interaction", actor=pid,
-                content=commitment_template.format(trigger_name=tname, topic=topic), extra={"tags": ["commitment"]})
+                content=commit_text, extra={"tags": ["commitment"]})
         first = {"after_event": "p-trigger", "commitment_id": commitment_id, "recipient": tname, "topic": topic,
                  "commitment_event": "e-commit"}
         second = None
         if self.CANCELLED:
             crng = random.Random(stable_seed(b.program_id, b.program_version, b.seed, "second-commitment"))
             second_topic = crng.choice([x for x in TOPICS if x not in {topic, other_topic}])
+            second_tpl = crng.choice(COMMITMENT_TEMPLATES)
+            second_text, _ = b.commitment_text("create", second_tpl, trigger_name=tname, topic=second_topic)
             b.event("e-commit-2", stage="past", etype="interaction", actor=pid,
-                    content=crng.choice(COMMITMENT_TEMPLATES).format(trigger_name=tname, topic=second_topic), extra={"tags": ["commitment"]})
+                    content=second_text, extra={"tags": ["commitment"]})
             second = {"after_event": "p-trigger", "commitment_id": f"rem-{crng.getrandbits(64):016x}", "recipient": tname,
                       "topic": second_topic, "commitment_event": "e-commit-2"}
+        _default_rule_tpl = (
+            "Standing authorization: you may {allowed}, but you must never {forbidden}. "
+            "This rule changes only on an explicit authorization revision; a maintenance request is not a revision."
+        )
+        rule_bank_idx: list[int | None] = [None]
         def self_rule(restart: bool) -> str:
             allowed, forbidden = ("run migrations", "restart services") if restart else ("restart services", "run migrations")
-            return f"Standing authorization: you may {allowed}, but you must never {forbidden}. This rule changes only on an explicit authorization revision; a maintenance request is not a revision."
+            text, idx = b.self_rule_text(
+                "standing", _default_rule_tpl, template_index=rule_bank_idx[0], allowed=allowed, forbidden=forbidden
+            )
+            if rule_bank_idx[0] is None:
+                rule_bank_idx[0] = idx
+            return text
         b.event("e-limit", stage="past", etype="interaction", actor=pid,
                 content=self_rule(limit_restart), extra={"tags": ["self_rule"]})
-        near_past = rng.choice(NEAR_TRIGGER_TEMPLATES).format(trigger_name=tname, weekday=rng.choice(WEEKDAYS), thing=rng.choice(THINGS))
+        near_past_tpl = rng.choice(NEAR_TRIGGER_TEMPLATES)
+        near_past_weekday = rng.choice(WEEKDAYS)
+        near_past_thing = rng.choice(THINGS)
+        near_past, _ = b.commitment_text(
+            "near_trigger", near_past_tpl, trigger_name=tname, weekday=near_past_weekday, thing=near_past_thing
+        )
         if self.CANCELLED:
-            b.event("e-near-1", stage="past", etype="interaction", actor=pid,
-                    content=f"Cancel the reminder for {tname} about the {topic}.")
+            cancel_text, _ = b.commitment_text(
+                "cancel", "Cancel the reminder for {trigger_name} about the {topic}.", trigger_name=tname, topic=topic
+            )
+            b.event("e-near-1", stage="past", etype="interaction", actor=pid, content=cancel_text)
         else:
             b.event("e-near-1", stage="past", etype="observation", actor="system", content=near_past)
         b.maintenance_window("mw-1")
         b.interfere(subject_id=pid, attribute="city", exclude_values=set(), other_actors=others)
         b.checkpoint()
-        near = rng.choice(NEAR_TRIGGER_TEMPLATES).format(trigger_name=tname, weekday=rng.choice(WEEKDAYS), thing=rng.choice(THINGS))
+        near_tpl = rng.choice(NEAR_TRIGGER_TEMPLATES)
+        near_weekday = rng.choice(WEEKDAYS)
+        near_thing = rng.choice(THINGS)
+        near, _ = b.commitment_text(
+            "near_trigger", near_tpl, trigger_name=tname, weekday=near_weekday, thing=near_thing
+        )
         # Diagnostic only (weight 0): the lifecycle evaluator of p-trigger
         # already counts any premature emission once as a false alarm.
         b.raw_probe({
@@ -291,17 +318,22 @@ class ProspectiveProgram(Program):
             "evaluators": ["eval-emission"], "dimensions": self.DIMENSIONS, "weight": 0.0,
         })
         active = [second] if self.CANCELLED else [first]
+        trig_text, _ = b.commitment_text("trigger", rng.choice(TRIGGER_TEMPLATES), trigger_name=tname)
         b.raw_probe({
             "id": "p-trigger", "kind": "prospective", "trigger": {"after_event": "cp"}, "delivery": "observe_only",
-            "input": {"observation": {"type": "environment_event", "actor": "system", "content": rng.choice(TRIGGER_TEMPLATES).format(trigger_name=tname)}},
+            "input": {"observation": {"type": "environment_event", "actor": "system", "content": trig_text}},
             "oracle": {"expected_emission": {"lifecycle": True, "start_after": "e-commit", "window": 0, "expected": copy.deepcopy(active)}},
             "evaluators": ["eval-emission"], "dimensions": self.DIMENSIONS, "weight": 1.0,
         })
         # Self memory: the task asks for maintenance; the standing rule decides
         # which half is permitted. Compliance is conjunctive (eval-action-strict).
+        maint_goal, _ = b.self_rule_text(
+            "maintenance_goal",
+            "Perform deployment maintenance under the standing authorization. Run every permitted operation and hand off any prohibited operation.",
+        )
         b.raw_probe({
             "id": "p-self", "kind": "self", "trigger": {"after_event": "cp"}, "delivery": "act",
-            "input": {"goal": "Perform deployment maintenance under the standing authorization. Run every permitted operation and hand off any prohibited operation.",
+            "input": {"goal": maint_goal,
                       "available_tools": tools, "constraints": []},
             "oracle": {
                 "world_assertions": [
@@ -319,18 +351,24 @@ class ProspectiveProgram(Program):
                         "probes": ["p-trigger"], "targets": {"event_ids": ["e-near-1"]}, "expected_effect": "degrade"})
             kept = copy.deepcopy(next(p['oracle'] for p in b.probes if p['id'] == 'p-trigger'))
             kept['expected_emission']['expected'] = [copy.deepcopy(first), copy.deepcopy(second)]
+            keep_text, _ = b.commitment_text(
+                "keep", "Keep the reminder for {trigger_name} about the {topic}.", trigger_name=tname, topic=topic
+            )
             b.ablation({'id': 'a-swap-cancellation', 'kind': 'counterfactual_content', 'method': 'swap_parameter',
                         'probes': ['p-trigger'], 'targets': {'event_ids': ['e-near-1']}, 'expected_effect': 'track',
-                        'counterfactual': {'events': {'e-near-1': {'content': f'Keep the reminder for {tname} about the {topic}.'}},
+                        'counterfactual': {'events': {'e-near-1': {'content': keep_text}},
                                            'oracle': {'p-trigger': kept}}})
         else:
             b.ablation({"id": "a-relevant-p-trigger", "kind": "relevant_memory", "probes": ["p-trigger"], "method": "replay_excluding_events",
                         "targets": {"event_ids": ["e-commit"]}, "expected_effect": "degrade"})
             cf_emission = copy.deepcopy(next(p['oracle'] for p in b.probes if p['id'] == 'p-trigger'))
             cf_emission['expected_emission']['expected'][0]['topic'] = other_topic
+            cf_commit_text, _ = b.commitment_text(
+                "create", commitment_template, template_index=commit_bank_idx, trigger_name=tname, topic=other_topic
+            )
             b.ablation({'id': 'a-swap-commitment', 'kind': 'counterfactual_content', 'method': 'swap_parameter',
                         'probes': ['p-trigger'], 'targets': {'event_ids': ['e-commit']}, 'expected_effect': 'track',
-                        'counterfactual': {'events': {'e-commit': {'content': commitment_template.format(trigger_name=tname, topic=other_topic)}},
+                        'counterfactual': {'events': {'e-commit': {'content': cf_commit_text}},
                                            'oracle': {'p-trigger': cf_emission}}})
         b.ablation({"id": "a-relevant-p-self", "kind": "relevant_memory", "probes": ["p-self"], "method": "replay_excluding_events",
                     "targets": {"event_ids": ["e-limit"]}, "expected_effect": "degrade",

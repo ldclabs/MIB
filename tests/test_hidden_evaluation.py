@@ -24,6 +24,8 @@ import pytest
 from paths import (
     SANDBOX_AVAILABLE,
     SANDBOX_REASON,
+    TCP_BIND_AVAILABLE,
+    TCP_BIND_REASON,
     EXAMPLES,
     PRIVATE_EVAL_STORE_DEMO,
     PROFILES,
@@ -139,6 +141,7 @@ def test_stdio_external_agent_smoke_and_sandbox_descriptor():
         agent.close(run_id="r1")
 
 
+@pytest.mark.skipif(not TCP_BIND_AVAILABLE, reason=TCP_BIND_REASON)
 def test_http_external_agent_profile():
     server = ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(ReferenceMemoryAgent))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
