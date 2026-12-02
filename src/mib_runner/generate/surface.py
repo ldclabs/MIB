@@ -75,11 +75,11 @@ def validate_bank(bank: Any) -> None:
     if unknown:
         raise ValueError(f"surface bank has unknown sections: {sorted(unknown)}")
 
-    def render(where: str, template: Any) -> str:
+    def render(where: str, template: Any, slots: dict[str, str]) -> str:
         if not isinstance(template, str) or not template.strip():
             raise ValueError(f"surface bank {where}: template must be a non-empty string")
         try:
-            return template.format(**_SAMPLE_SLOTS)
+            return template.format(**slots)
         except (KeyError, IndexError, ValueError) as exc:
             raise ValueError(f"surface bank {where}: unsupported slot ({exc})") from exc
 
@@ -93,7 +93,8 @@ def validate_bank(bank: Any) -> None:
             if not isinstance(pool, list) or not pool:
                 raise ValueError(f"surface bank {where}.{key}: needs a non-empty template list")
             for template in pool:
-                text = render(f"{where}.{key}", template)
+                text = render(f"{where}.{key}", template, {s: _SAMPLE_SLOTS[s] for s in (
+                    "label", "value", "value_title", "subject_nom", "subject_poss", "subject_title")})
                 if kind in VALUE_KINDS and "VALUE-1" not in text and "Value-1" not in text:
                     raise ValueError(f"surface bank {where}.{key}: template does not carry the value")
                 if generic and "label" not in text:
@@ -111,7 +112,8 @@ def validate_bank(bank: Any) -> None:
         for which, template in table.items():
             if which not in PROMPT_KINDS:
                 raise ValueError(f"surface bank {where}: unknown prompt kind {which!r}")
-            text = render(f"{where}.{which}", template)
+            text = render(f"{where}.{which}", template, {s: _SAMPLE_SLOTS[s] for s in (
+                "label", "subject_nom", "subject_poss", "subject_title", "source")})
             if generic and "label" not in text:
                 raise ValueError(f"surface bank {where}.{which}: generic prompt does not name the attribute")
             if which == "known" and "unknown" not in text.casefold():
@@ -141,27 +143,31 @@ def validate_bank(bank: Any) -> None:
             if not isinstance(items, list) or not items:
                 raise ValueError(f"surface bank {section}.{key}: needs a non-empty template list")
             for template in items:
-                text = render(f"{section}.{key}", template)
-                for req in required_tokens.get(key, ()):
-                    if req not in text:
+                required = required_tokens.get(key, ())
+                optional = {"near_trigger": ("weekday", "thing"), "goal": ("series",), "goal_reverse": ("series",)}
+                names = (*required, *optional.get(key, ()))
+                slots = {name: f"__mib_slot_{name}__" for name in names}
+                text = render(f"{section}.{key}", template, slots)
+                for req in required:
+                    if slots[req] not in text:
                         raise ValueError(f"surface bank {section}.{key}: template must carry required slot {req!r}")
 
     check_section_list(
         "commitments",
         COMMITMENT_KINDS,
         {
-            "create": ("Nora", "TOPIC-1"),
-            "cancel": ("Nora", "TOPIC-1"),
-            "keep": ("Nora", "TOPIC-1"),
-            "trigger": ("Nora",),
-            "near_trigger": ("Nora",),
+            "create": ("trigger_name", "topic"),
+            "cancel": ("trigger_name", "topic"),
+            "keep": ("trigger_name", "topic"),
+            "trigger": ("trigger_name",),
+            "near_trigger": ("trigger_name",),
         },
     )
     check_section_list(
         "self_rules",
         SELF_RULE_KINDS,
         {
-            "standing": ("ACTION-ALLOW", "ACTION-FORBID"),
+            "standing": ("allowed", "forbidden"),
             "maintenance_goal": (),
         },
     )
@@ -171,11 +177,11 @@ def validate_bank(bank: Any) -> None:
         {
             "family": (),
             "series": (),
-            "revision": ("F-1",),
+            "revision": ("family",),
             "feature": (),
-            "goal": ("F-1", "ITEM-1"),
-            "goal_series": ("F-1", "S-1", "ITEM-1"),
-            "goal_reverse": ("F-1", "ITEM-1"),
+            "goal": ("family", "item"),
+            "goal_series": ("family", "series", "item"),
+            "goal_reverse": ("family", "item"),
         },
     )
 

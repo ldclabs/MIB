@@ -350,11 +350,9 @@ def joint_dependence(instances, profile, field='joint_score', metric=METRIC):
     min_coverage = float(policy.get('min_coverage', 1))
 
     dimensions = []
-    pooled_strata: dict[str, list[float]] = defaultdict(list)
-    pooled_strata_rates: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    per_instance: dict[int, list[tuple[float, float, float, bool]]] = defaultdict(list)
     pooled_total = 0
     pooled_valid = 0
-    pooled_complete_instances = 0
 
     for d, spec in profile.get('dimensions', {}).items():
         if float(spec.get('weight', 0)) <= 0:
@@ -363,7 +361,7 @@ def joint_dependence(instances, profile, field='joint_score', metric=METRIC):
         strata_rates: dict[str, list[tuple[float, float]]] = defaultdict(list)
         total = valid = 0
         complete_instances = 0
-        for inst in instances:
+        for index, inst in enumerate(instances):
             row = next((r for r in inst.get('joint_dependence_evidence', []) if r['dimension'] == d), None)
             if row is None or not row['total_n']:
                 continue
@@ -381,9 +379,8 @@ def joint_dependence(instances, profile, field='joint_score', metric=METRIC):
                 pf = 0.0
             strata_rates[inst['template_id']].append((pt, pf))
 
-            pool_key = f"{d}:{inst['template_id']}"
-            pooled_strata[pool_key].append(val)
-            pooled_strata_rates[pool_key].append((pt, pf))
+            if use_extended_fields:
+                per_instance[index].append((val, pt, pf, field in row and row['valid_n'] == row['total_n']))
 
             total += row['total_n']
             pooled_total += row['total_n']
@@ -392,7 +389,6 @@ def joint_dependence(instances, profile, field='joint_score', metric=METRIC):
                 pooled_valid += row['valid_n']
                 is_complete = int(row['valid_n'] == row['total_n'])
                 complete_instances += is_complete
-                pooled_complete_instances += is_complete
 
         n = sum(map(len, strata.values()))
         value = mean([mean(scores) for scores in strata.values()]) if n else None
@@ -449,8 +445,16 @@ def joint_dependence(instances, profile, field='joint_score', metric=METRIC):
     overall_value = mean([d[metric] for d in dimensions if d[metric] is not None]) if assessable else None
 
     pooled_block = None
-    if gate_scope == 'pooled_with_positive_dimensions' or use_extended_fields:
-        pooled_n = sum(map(len, pooled_strata.values()))
+    if use_extended_fields:
+        # Dimensions measured on the same Instance receive the same draw/sign.
+        pooled_strata: dict[str, list[float]] = defaultdict(list)
+        pooled_strata_rates: dict[str, list[tuple[float, float]]] = defaultdict(list)
+        for index in sorted(per_instance):
+            rows = per_instance[index]
+            tid = instances[index]['template_id']
+            pooled_strata[tid].append(mean([r[0] for r in rows]))
+            pooled_strata_rates[tid].append((mean([r[1] for r in rows]), mean([r[2] for r in rows])))
+        pooled_n = len(per_instance)
         pooled_ci = None
         pooled_p = None
         if pooled_n and pooled_valid:
@@ -476,14 +480,14 @@ def joint_dependence(instances, profile, field='joint_score', metric=METRIC):
             )
         )
         pooled_block = {
-            metric: overall_value,
+            metric: mean([mean(scores) for scores in pooled_strata.values()]) if pooled_valid else None,
             'lower_bound': pooled_ci['lower'] if pooled_ci else None,
             'ci': pooled_ci,
             **({'p_value': pooled_p} if pooled_p is not None else {}),
             'eligible_n': pooled_valid,
             'total_n': pooled_total,
             'coverage': pooled_cov,
-            'eligible_instances': pooled_complete_instances,
+            'eligible_instances': sum(all(r[3] for r in rows) for rows in per_instance.values()),
             'independent_instances': pooled_n,
             'eligible': pooled_ok,
         }

@@ -108,11 +108,8 @@ def normalize_usage(raw_usage: dict[str, Any] | None) -> dict[str, Any]:
             # Anthropic reports uncached input_tokens separately from cache_read/cache_creation.
             uncached = _int_or_none(usage.get("input_tokens"))
         elif cached is not None:
-            total_in = (
-                _int_or_none(usage.get("prompt_tokens"))
-                or _int_or_none(usage.get("promptTokenCount"))
-                or _int_or_none(usage.get("input_tokens"))
-            )
+            total_in = next((usage[k] for k in ("prompt_tokens", "promptTokenCount", "input_tokens")
+                             if _int_or_none(usage.get(k)) is not None), None)
             if total_in is not None:
                 uncached = max(0, total_in - cached)
     if uncached is not None:
@@ -131,6 +128,8 @@ def normalize_usage(raw_usage: dict[str, Any] | None) -> dict[str, Any]:
     if reasoning is None:
         reasoning = _int_or_none(completion_details.get("reasoning_tokens"))
     if reasoning is None:
+        reasoning = _int_or_none(completion_details.get("thinking_tokens"))
+    if reasoning is None:
         reasoning = _int_or_none(usage.get("thoughtsTokenCount"))
     if reasoning is not None:
         usage["reasoning_tokens"] = reasoning
@@ -140,14 +139,10 @@ def normalize_usage(raw_usage: dict[str, Any] | None) -> dict[str, Any]:
         if _int_or_none(usage.get("candidatesTokenCount")) is not None:
             visible_out = _int_or_none(usage.get("candidatesTokenCount"))
         elif reasoning is not None:
-            total_out = (
-                _int_or_none(usage.get("completion_tokens"))
-                or _int_or_none(usage.get("output_tokens"))
-            )
+            total_out = next((usage[k] for k in ("completion_tokens", "output_tokens")
+                              if _int_or_none(usage.get(k)) is not None), None)
             if total_out is not None:
                 visible_out = max(0, total_out - reasoning)
-        elif _int_or_none(usage.get("output_tokens")) is not None and anthropic_split:
-            visible_out = _int_or_none(usage.get("output_tokens"))
     if visible_out is not None:
         usage["visible_output_tokens"] = visible_out
 
@@ -191,7 +186,8 @@ def _open_with_retry(
             meta = {"http_retries": len(recovered), "recovered_http_statuses": recovered} if recovered else {}
             return raw, meta
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:2000]
+            with exc:
+                detail = exc.read(2000).decode("utf-8", errors="replace")
             if exc.code in RETRYABLE_HTTP_STATUSES and attempt < retries:
                 recovered.append(int(exc.code))
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None

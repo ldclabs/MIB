@@ -32,8 +32,9 @@ def main(argv=None):
     vf=sp.add_parser("verify-attestation-file"); vf.add_argument("attestation_file"); vf.add_argument("--public-report"); vf.add_argument("--expected-key-id"); vf.add_argument("--expected-public-key"); vf.add_argument("--i-understand-this-proves-nothing",action="store_true",dest="unpinned")
     q=sp.add_parser("compare"); q.add_argument("result_a"); q.add_argument("result_b"); q.add_argument("--resamples",type=int,default=5000); q.add_argument("--seed",default="20260819")
     h=sp.add_parser("serve"); h.add_argument("--host",default="127.0.0.1"); h.add_argument("--port",type=int,default=8088)
+    h.add_argument("--signed-tokens-only", action="store_true", help="Accept only signed scoped API tokens")
     args=p.parse_args(argv)
-    if args.cmd=="serve": return serve(args.config,args.host,args.port)
+    if args.cmd=="serve": return serve(args.config,args.host,args.port,signed_tokens_only=args.signed_tokens_only)
     if args.cmd=="verify-attestation-file":
         obj=json.loads(Path(args.attestation_file).read_text(encoding="utf-8")); att=obj["attestation"]; sig=obj["signature"]
         # A signature that only validates against the key carried inside the

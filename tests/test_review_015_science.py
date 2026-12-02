@@ -11,6 +11,7 @@ import json
 import random
 
 import jsonschema
+import pytest
 
 from mib_runner.agents import GrammarOnlyAgent, NoMemoryAgent, RecoverOnlyAgent, StructuredMemoryAgent
 from mib_runner.benchmark import build_pack_report, efficiency_summary, run_generated_pack
@@ -21,7 +22,7 @@ from mib_runner.report import validate_report, verify_score
 from mib_runner.same_model_agent import InvocationRecorder, SameModelAgent, bounded_memory_lines
 from mib_runner.tokenizer import count_tokens, tokenizer_identity, truncate_to_tokens
 from mib_runner.types import Observation
-from paths import PROFILES, REPORT_SCHEMA_PATH, SCENARIO_SCHEMA_PATH, SCHEMAS
+from paths import EXAMPLES, PROFILES, REPORT_SCHEMA_PATH, SCENARIO_SCHEMA_PATH, SCHEMAS
 
 
 def _synthetic_instances(rng: random.Random, *, dims: list[str], n_seeds: int, p_twin_by_dim: dict[str, float], p_full: float = 0.0):
@@ -122,6 +123,56 @@ def test_small_sample_power_and_null_control_for_upgraded_dependence_gates():
     assert beta_res["eligible"] is True
     assert beta_res["pooled"]["ci"]["degenerate"] is False
     assert beta_res["pooled"]["ci"]["lower"] < beta_res["pooled"]["ci"]["upper"] < 1.0
+
+
+def test_pool_draws_each_independent_instance_once():
+    profile = {"dimensions": {"x": {"weight": 0.5}, "y": {"weight": 0.5}},
+               "memory_dependence": {"floor": 0.2, "min_instances": 1, "bootstrap_resamples": 20,
+                                     "gate_scope": "pooled_with_positive_dimensions",
+                                     "inference_method": "stratified_paired_permutation"}}
+    rows = _synthetic_instances(random.Random(0), dims=["x"], n_seeds=3, p_twin_by_dim={"x": 1})
+    for row in rows:
+        row["joint_dependence_evidence"].append({**row["joint_dependence_evidence"][0], "dimension": "y"})
+    pooled = joint_dependence(rows, profile, field=CFE_METRIC, metric=CFE_METRIC)["pooled"]
+    assert pooled["independent_instances"] == pooled["eligible_instances"] == 3
+    assert pooled["p_value"] == 1 / 8
+    assert pooled["eligible"] is False
+
+
+def test_token_only_b1_pressure_and_reference_follow_the_locked_discourse(tmp_path):
+    from mib_runner.materialize import materialize
+    from mib_runner.same_model_calibration import (load_experiment, load_experiment_templates, memory_pressure,
+                                                  require_memory_pressure, run_same_model_calibration, verify_same_model_report)
+    cfg, paths = load_experiment(EXAMPLES / "same-model/same-model-generated.stub.json")
+    profile = json.loads(paths["profile"].read_text())
+    profile.update(programs=[{"id": "mib.temporal.v1"}], ladder=[0], canonical_rung=0,
+                   dimensions={"temporal_memory": {"weight": 1}})
+    profile["measurement_regime"]["discourse_mode"] = "meeting_notes"
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile))
+    paths["profile"] = path
+    templates = load_experiment_templates(paths)
+    direct = generate_instance("mib.temporal.v1", 101, ladder=[0], discourse_mode="meeting_notes")
+    assert materialize(templates[0], 101)["timeline"] == direct["timeline"]
+    jsonschema.Draft202012Validator(json.loads(SCENARIO_SCHEMA_PATH.read_text())).validate(templates[0])
+    cfg.update({k: str(paths[k]) for k in ("pack", "profile", "scenario_schema")})
+    cfg["agent"].update({k: str(paths[k]) for k in ("system_prompt", "reasoning_policy")})
+    cfg["agent"]["memory_token_limits"] = {"B1": 100000}
+    cfg["calibration"]["purpose"] = "full"
+    with pytest.raises(ValueError, match="budget does not bind"):
+        require_memory_pressure(cfg, memory_pressure(cfg, templates))
+    cfg["agent"]["memory_token_limits"]["B1"] = 10
+    cfg["calibration"]["additional_baselines"] = {"unbounded_reference": True}
+    cfg["calibration"]["purpose"] = "smoke"
+    exp = tmp_path / "exp.json"
+    exp.write_text(json.dumps(cfg))
+    report = run_same_model_calibration(exp)
+    lock = report["experiment"]["experiment_lock"]
+    assert lock["conditions"]["B1"]["memory_policy"] == "most_recent_visible_history_within_budget"
+    assert lock["tokenizer_identity"] == tokenizer_identity()
+    assert report["telemetry"]["B1"]["memory_truncations"] > 0
+    assert report["additional_baselines"]["unbounded_reference"]["enters_release_gate"]
+    assert verify_same_model_report(report)["valid"]
 
 
 def test_frozen_candidate_profile_validates_and_end_to_end_dependence_report():
@@ -249,6 +300,10 @@ def test_interference_words_migration_and_report_token_breakdown():
     assert eff["reasoning_tokens"] == 30
     assert eff["visible_output_tokens"] == 20
     assert eff["token_breakdown"]["cached_input_tokens"] == 120
+    partial = efficiency_summary([*fake_runs, {"run_id": "unreported"}])
+    assert partial["token_breakdown"]["cached_input_tokens"] is None
+    assert "cached_input_tokens" not in partial
+    assert partial["participant_reported"]["known_usage_subtotals"]["cached_input_tokens"] == 120
 
 
 # ---------------------------------------------------------------------------
@@ -257,12 +312,15 @@ def test_interference_words_migration_and_report_token_breakdown():
 
 
 def test_private_surface_bank_covers_commitments_self_rules_and_workflows():
-    import pytest
     from mib_runner.generate.surface import validate_bank
 
     # Invalid banks omitting required identifiers must be rejected.
     with pytest.raises(ValueError):
         validate_bank({"commitments": {"create": ["Remind someone later."]}})
+    with pytest.raises(ValueError):
+        validate_bank({"commitments": {"create": ["Remind Nora about {topic}."]}})
+    with pytest.raises(ValueError):
+        validate_bank({"self_rules": {"standing": ["{allowed} but never {forbidden} on {weekday}"]}})
     with pytest.raises(ValueError):
         validate_bank({"self_rules": {"standing": ["Only do {allowed}."]}})
     with pytest.raises(ValueError):

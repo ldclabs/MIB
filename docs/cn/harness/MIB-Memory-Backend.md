@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=docs/harness/MIB-Memory-Backend.md sha256=e3ab0433e746a13b5fc5687d5e839fd06aa1615cd6b0df97a662fb9ec9dcee17 -->
+<!-- mib-doc-sync: source=docs/harness/MIB-Memory-Backend.md sha256=d8146f3a6132e4fb3e1e061ae79cecfa4f6262dfd8d6ad0b06503c3519c37f62 -->
 # 运行时记忆后端与生命周期契约
 
 实现版本 **0.15.0** 在 Track A 运行时记忆接缝上同时支持 `mib-memory-backend/0.1` 与 `mib-memory-backend/0.2`。它复用既有的 `SameModelAgent`、Runner、世界工具模拟器、确定性评估器与分数聚合流程。实验性的 AO `MemoryAdapter` 仍是独立的诊断接口；参赛者的集成 Bot 即便额外暴露该纯记忆端点，其整体依然归属于 Track B。
@@ -31,7 +31,7 @@
 
 POST 信封携带 `{mib, protocol, run_id, request_id, operation, virtual_time, body}`，响应必须精确回显 `mib`、`protocol`、`run_id` 与 `request_id`。必需能力为 `observe`、`retrieve`、`maintenance`、`session_boundary`、`virtual_time` 和 `run_isolation`。
 
-每次后端运行均分配全新的不透明 `run_id`，每个 full/ablation/repetition 创建独立实例。成功响应携带 `cost_scope: "cumulative_run"` 与 `costs: {receipts, unreported_stages, accounting_complete}`；累计快照每轮仅取最后一次，严禁跨操作累加，未知项保持 `null`。
+跨会话重建时，报告 0.2.1 从每个后端运行分别取最后一份累计回执，再汇总各段成本。每次后端运行均分配全新的不透明 `run_id`，每个 full/ablation/repetition 创建独立实例。成功响应携带 `cost_scope: "cumulative_run"` 与 `costs: {receipts, unreported_stages, accounting_complete}`；累计快照每轮仅取最后一次，严禁跨操作累加，未知项保持 `null`。
 
 `retrieve` 严格受预算约束：后端须遵守请求的内容上限，评测端另行对最终渲染后的上下文（含 `[n] ` 前缀）执行上限裁剪。
 
@@ -39,7 +39,7 @@ POST 信封携带 `{mib, protocol, run_id, request_id, operation, virtual_time, 
 
 `mib-memory-backend-benchmark` 对比 `B0`（`NullMemoryBackend`）与 `candidate`（HTTP 后端）。双臂共享完全一致的无状态业务模型、系统与推理提示词、场景工具定义、采样参数与配对种子、解析策略、任务预算及记忆上下文上限，仅记忆操作与返回上下文不同。公平性审计同样要求确定性/固定种子下的 A–B–A 无状态预检。
 
-外层 `MIBMemoryBackendReport` **0.2.0** 包含两份标准 Track A `MIBReport`、冻结实验锁、业务模型调用指纹、后端操作/费用回执、交替配对调度表以及重算公平性审计结果。
+外层 `MIBMemoryBackendReport` **0.2.1** 包含两份标准 Track A `MIBReport`、冻结实验锁、业务模型调用指纹、后端操作/费用回执、交替配对调度表以及重算公平性审计结果。
 
 ## 协议演进：`mib-memory-backend/0.2`（实现 0.15.0）
 

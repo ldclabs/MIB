@@ -48,7 +48,9 @@ def _load_tiktoken_encoding(name: str):
 def tokenizer_identity(tokenizer: str = DEFAULT_TOKENIZER, *, force_reference: bool = False) -> dict[str, Any]:
     """Return an honest, reproducible identifier for the active token counter."""
     name = str(tokenizer or DEFAULT_TOKENIZER)
-    if not force_reference and name == "o200k_base":
+    if name != DEFAULT_TOKENIZER:
+        raise ValueError(f"unsupported budget tokenizer: {name}")
+    if not force_reference:
         enc, impl = _load_tiktoken_encoding(name)
         if enc is not None and impl is not None:
             return {
@@ -58,7 +60,7 @@ def tokenizer_identity(tokenizer: str = DEFAULT_TOKENIZER, *, force_reference: b
             }
     return {
         "encoding": name,
-        "implementation": REFERENCE_IMPLEMENTATION if name == "o200k_base" else f"{name}@mib-ref-v1",
+        "implementation": REFERENCE_IMPLEMENTATION,
         "exact_o200k_base": False,
     }
 
@@ -109,7 +111,9 @@ def count_tokens(
     if not text:
         return 0
     name = str(tokenizer or DEFAULT_TOKENIZER)
-    if not force_reference and name == "o200k_base":
+    if name != DEFAULT_TOKENIZER:
+        raise ValueError(f"unsupported budget tokenizer: {name}")
+    if not force_reference:
         enc, _ = _load_tiktoken_encoding(name)
         if enc is not None:
             return len(enc.encode(text, disallowed_special=()))

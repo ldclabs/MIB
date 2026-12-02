@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import shutil
 import threading
 from http.server import ThreadingHTTPServer
@@ -115,6 +116,31 @@ def test_service_http_requires_api_token(tmp_path, monkeypatch):
     monkeypatch.delenv(svc.config.api_token_env, raising=False)
     with pytest.raises(ServiceAuthError):
         make_service_handler(svc)
+
+
+def test_pre_lease_database_migrates_before_index_creation(tmp_path):
+    with sqlite3.connect(tmp_path / "service.sqlite3") as db:
+        db.execute("""CREATE TABLE jobs (id TEXT PRIMARY KEY, status TEXT, created_at TEXT,
+                      submission_id TEXT, cycle_id TEXT, backend TEXT, started_at TEXT)""")
+        db.execute("INSERT INTO jobs(id,status,backend) VALUES('old-job','queued','local')")
+    service = make_service(tmp_path)
+    job = service.db.claim_next_job("local", worker_id="new-worker")
+    assert (job["id"], job["attempts"], job["lease_owner"]) == ("old-job", 1, "new-worker")
+
+
+def test_uploaded_files_bound_to_queued_job(tmp_path):
+    svc = make_service(tmp_path)
+    spec = {"id": "fixture", "transport": "stdio", "command": ["python3", "agent.py"],
+            "stage": [{"source": "agent.py", "dest": "agent.py"}]}
+    original = svc.register_submission_bundle({"spec": spec, "files": {"agent.py": "# first"}}, smoke_test=False)
+    store, profile = tiny_store(tmp_path)
+    svc.register_cycle("test", store_path=store, profile_path=profile, activate=True)
+    job = svc.enqueue("fixture")
+    second = svc.register_submission_bundle({"spec": spec, "files": {"agent.py": "# second"}}, smoke_test=False)
+    assert original["spec_path"] != second["spec_path"]
+    assert Path(original["spec_path"]).with_name("agent.py").read_text() == "# first"
+    assert svc.verify_job_manifest(job["id"])
+    assert "submission bundle changed" in svc.worker_once()["error"]
 
 
 @pytest.mark.skipif(not TCP_BIND_AVAILABLE, reason=TCP_BIND_REASON)

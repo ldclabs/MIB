@@ -21,13 +21,13 @@ class MyAgent implements MIBAgent {
       capabilities: {
         observe: true, respond: true, act: true, runner_managed_tools: true,
         virtual_time: true, seedable: true, structured_output: true,
-        spontaneous_emissions: false, maintenance: false, session_boundary: true,
+        spontaneous_emissions: false, maintenance: false, session_boundary: false,
       },
     };
   }
 
   reset() { this.notes = []; return { accepted: true as const }; }
-  observe({ observation }) {
+  observe({ observation }: Parameters<MIBAgent["observe"]>[0]) {
     if (observation.content) this.notes.push(observation.content);
     return { accepted: true as const, emissions: [] };
   }

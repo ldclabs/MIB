@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=docs/MIB-Specification.md sha256=d50012e3acceb2b404f52f14364a35744cf552e4d6d0b3e649ec410ca525ec34 -->
+<!-- mib-doc-sync: source=docs/MIB-Specification.md sha256=0ed632dadf31a8bbabb455809efc54fef3ae7477a35d23af1a7ff8666a13d7b8 -->
 # MIB 规范
 
 ## 记忆智能基准（Memory Intelligence Benchmark）—— 格式 v0.2，度量修订版本 0.5.0
@@ -392,11 +392,13 @@ Runner 遥测记录针对 observe、respond、act、maintenance 以及 reset 的
 
 同模型校准报告的核验会检查实验锁，根据保留的遥测与审计证据重算公平性，并将发布门槛计数与模板门槛明细及模型身份核对。该核验仅确立聚合证据的一致性：这类报告未保留用于独立回放的原始模型输出、生命周期回执或逐实例因果证据。
 
-固定模型校准和运行时记忆后端支持确认式会话边界。若 Profile 要求从 `persisted_state` 重建 Agent，执行入口会在联系模型前报告协议不支持。
+固定模型校准支持确认式会话边界。后端对照实验使用声明了 `persisted_state` 能力的 v0.2 后端时，Profile 可以要求从持久状态重建会话。
 
 可选的 `observe_decision_types` 根据公开观测类型路由业务模型的观测决策。所有观测仍会进入记忆形成。相同的声明路由器应用于每个记忆臂，且绝不读取探针、相关性、Oracle 或触发标签。
 
 # 14. 实现 0.15.0 协议与度量增强
+
+实现版本 0.15.1 先计算每个 Instance 所涉维度的平均效应，再在各 Program 内及固定的 Program 之间取平均，得到池化依赖效应。每个 Instance 只参与一次抽样或符号翻转。冻结候选 Profile 0.6.1 采用这项修正。使用 token 预算的 Track A 实验在实验锁中记录分词器实现。只要 B1 受到字符或 token 预算约束，完整历史的准入参考就取自独立的无预算对照组。
 
 实现版本 **0.15.0** 保持核心度量修订版 **0.5.0** 以及历史报告的向后核验完全不变，并新增以下向后兼容的协议、统计与工程扩展：
 

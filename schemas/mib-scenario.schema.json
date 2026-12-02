@@ -388,6 +388,9 @@
             "surface_bank": {
               "type": "object",
               "description": "Evaluator-side wording configuration preserved when materializing this Program template."
+            },
+            "discourse_mode": {
+              "enum": ["sentence", "coreference", "meeting_notes"]
             }
           }
         }

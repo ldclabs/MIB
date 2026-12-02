@@ -26,7 +26,7 @@ class ServiceAuthError(RuntimeError):
 
 
 def make_service_handler(service: EvaluationService, *, allow_signed_tokens_only: bool = False):
-    token = service.api_token()
+    token = None if allow_signed_tokens_only else service.api_token()
     if not token and not allow_signed_tokens_only:
         raise ServiceAuthError(
             f"HTTP API requires a bearer token; set ${service.config.api_token_env}. "
@@ -197,8 +197,8 @@ def make_service_handler(service: EvaluationService, *, allow_signed_tokens_only
     return Handler
 
 
-def serve(config_path:str,host:str="127.0.0.1",port:int=8088):
+def serve(config_path:str,host:str="127.0.0.1",port:int=8088, *, signed_tokens_only: bool = False):
     service=EvaluationService(ServiceConfig.load(config_path))
-    handler=make_service_handler(service)
+    handler=make_service_handler(service, allow_signed_tokens_only=signed_tokens_only)
     server=ThreadingHTTPServer((host,port),handler)
     server.serve_forever()

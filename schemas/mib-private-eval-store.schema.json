@@ -105,6 +105,9 @@
     "surface_bank": {
       "type": "object"
     },
+    "discourse_mode": {
+      "enum": ["sentence", "coreference", "meeting_notes"]
+    },
     "session_boundary": {
       "type": "boolean"
     }

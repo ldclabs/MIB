@@ -69,7 +69,7 @@ def _make_v2_backend_handler(state: dict):
             rid = req["run_id"]
             state["ops"].append(op)
             runs = state.setdefault("runs", {})
-            costs = {"receipts": [], "unreported_stages": [], "accounting_complete": False}
+            costs = {"receipts": [{"source_run": rid}], "unreported_stages": [], "accounting_complete": False}
             body: dict = {"accepted": True, "cost_scope": "cumulative_run", "costs": costs}
 
             if op == "reset":
@@ -191,6 +191,7 @@ def test_bounded_multi_hop_memory_expand_tool():
             prompt = messages[-1]["content"]
             if self.step == 1:
                 assert '"memory_expand"' in prompt
+                assert '"id":"node:0"' in prompt.replace(" ", "")
                 return ModelCompletion(json.dumps({"type": "memory_expand", "item_ids": ["node:0"]}))
             assert "SOLARIS" in prompt
             return ModelCompletion(json.dumps({"type": "message", "content": "SOLARIS"}))
@@ -215,6 +216,34 @@ def test_bounded_multi_hop_memory_expand_tool():
     assert out.content == "SOLARIS"
     assert "expand" in state["ops"]
     agent.close(run_id="r2")
+
+
+def test_attention_and_packet_text_share_the_rendered_budget():
+    from mib_runner.memory_backend import NullMemoryBackend
+
+    class Hints(NullMemoryBackend):
+        def observe(self, observation):
+            return self._result("observe", attention_candidates=[{"note": "historical-detail " * 30}])
+
+    class Model:
+        def identity(self):
+            return {"model_id": "fixture"}
+
+        def complete(self, *, messages, **kwargs):
+            prompt = messages[-1]["content"]
+            memory = prompt.split("LONG_TERM_MEMORY_CONTEXT:\n")[1].split("\n\n")[0]
+            assert len(memory) <= 40
+            assert "historical-detail" not in prompt
+            return ModelCompletion('{"emissions":[]}')
+
+    rec = InvocationRecorder()
+    agent = SameModelAgent(condition="candidate", model_client=Model(), system_prompt="s", reasoning_policy="r",
+                           model_parameters={}, recorder=rec, memory_backend=Hints(protocol_version=PROTOCOL_V2),
+                           memory_config={"observe_decisions": True, "attention_gated_observe": True, "max_memory_chars": 40})
+    agent.reset(run_id="r", seed=1, virtual_time=None)
+    agent.observe(run_id="r", request_id="o", observation=Observation("o", "user_message", content="Hello"))
+    assert rec.summary()["model_calls"] == 1
+    assert rec.summary()["memory_truncations"] == 1
 
 
 def test_backend_benchmark_supports_persisted_state_with_v2_and_rejects_v1(tmp_path):
@@ -261,7 +290,7 @@ def test_backend_benchmark_supports_persisted_state_with_v2_and_rejects_v1(tmp_p
             txt = messages[-1]["content"]
             if "Return exactly A" in txt: return ModelCompletion("A")
             if "Return exactly B" in txt: return ModelCompletion("B")
-            return ModelCompletion(json.dumps({"type": "message", "content": "unknown"}))
+            return ModelCompletion(json.dumps({"type": "message", "content": "unknown"}), usage={"cached_input_tokens": 4})
         def close(self): pass
 
     report = run_backend_benchmark(
@@ -272,6 +301,16 @@ def test_backend_benchmark_supports_persisted_state_with_v2_and_rejects_v1(tmp_p
     verified = verify_backend_report(report)
     assert verified["valid"] is True, verified["errors"]
     assert "export_state" in state["ops"] and "restore" in state["ops"]
+    evidence = report["backend_runs"]["candidate"][0]
+    assert len(evidence["backend_run_ids"]) == 2
+    assert [r["source_run"] for r in evidence["costs"]["receipts"]] == evidence["backend_run_ids"]
+    child = report["reports"]["candidate"]
+    assert child["efficiency"]["cached_input_tokens"] == 4 * len(report["business_calls"]["candidate"])
+    from mib_runner.report import validate_report
+    from paths import REPORT_SCHEMA_PATH
+    validate_report(child, json.loads(REPORT_SCHEMA_PATH.read_text()))
+    child["efficiency"]["cached_input_tokens"] += 1
+    assert not verify_backend_report(report)["valid"]
 
     # A v0.1 backend without persisted_state MUST still be rejected cleanly!
     v1_factory = lambda: HttpMemoryBackend("http://127.0.0.1:1", protocol_version=PROTOCOL, in_memory_handler=handler)

@@ -94,17 +94,18 @@ def validate_retrieval(
 
 class NullMemoryBackend:
     """B0: current-task working state is owned by SameModelAgent; nothing persists."""
-    def __init__(self, *, protocol_version: str = PROTOCOL):
+    def __init__(self, *, protocol_version: str = PROTOCOL, capabilities: dict[str, bool] | None = None):
         if protocol_version not in SUPPORTED_PROTOCOLS:
             raise ValueError(f"unsupported backend protocol_version: {protocol_version!r}")
         self.protocol_version = protocol_version
+        self.capabilities = capabilities
         self.run_id = None
         self.operations = []
 
     def describe(self):
         caps = dict.fromkeys(CAPABILITIES, True)
         if self.protocol_version == PROTOCOL_V2:
-            caps.update({"attention": True, "expand": True, "persisted_state": True, "token_budget": True})
+            caps.update(dict.fromkeys(OPTIONAL_V2_CAPABILITIES, True) if self.capabilities is None else self.capabilities)
         return {
             "protocol": self.protocol_version,
             "implementation": {"name": "MIB NullBackend", "version": "0.2.0" if self.protocol_version == PROTOCOL_V2 else "0.1.0"},
@@ -133,7 +134,7 @@ class NullMemoryBackend:
         return self._result("reset")
 
     def observe(self, observation):
-        extra = {"attention_candidates": []} if self.protocol_version == PROTOCOL_V2 else {}
+        extra = {"attention_candidates": []} if self.describe()["capabilities"].get("attention") else {}
         return self._result("observe", **extra)
 
     def retrieve(self, *, query, limit_chars, virtual_time, limit_tokens=None, tokenizer=None):
@@ -340,6 +341,9 @@ class HttpMemoryBackend:
                     self._descriptor = desc
             else:
                 self._descriptor = check_backend_descriptor(self._call("describe", describe=True))
+                if self._descriptor["protocol"] != self.protocol_version:
+                    self._descriptor = None
+                    raise AdapterLifecycleError("backend descriptor differs from the requested protocol")
                 self._negotiated_protocol = self._descriptor["protocol"]
         expected = getattr(self, "expected_descriptor_digest", None)
         if expected is not None and digest(self._descriptor) != expected:

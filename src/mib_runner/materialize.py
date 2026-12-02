@@ -69,7 +69,7 @@ def materialize(scenario: dict[str, Any], seed: int | str = 0) -> dict[str, Any]
         from .generate import generate_instance
         instance = generate_instance(program['id'], seed, rung=int(program.get('rung', 0)), ladder=program.get('ladder'),
                                      session_boundary=bool(program.get('session_boundary', False)), parameters=program.get('params'),
-                                     surface_bank=program.get('surface_bank'))
+                                     surface_bank=program.get('surface_bank'), discourse_mode=program.get('discourse_mode', 'sentence'))
         if program.get('version') and program['version'] != instance['instantiation']['program_version']:
             raise MaterializationError('Program version differs from the experiment lock')
         instance['id'] = scenario['id']

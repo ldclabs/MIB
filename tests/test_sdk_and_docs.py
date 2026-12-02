@@ -106,6 +106,27 @@ def test_python_memory_backend_sdk_v02_handler_and_example_server():
     assert st == 413
 
 
+def test_retrying_sdk_requests_preserves_observations_and_lifecycle_results():
+    class CountingAgent(MIBAgentBase):
+        def reset(self, **kwargs):
+            self.count = 0
+            return {"accepted": True}
+
+        def observe(self, **kwargs):
+            self.count += 1
+            return {"accepted": True, "count": self.count}
+
+    adapter = InMemoryAgentAdapter(CountingAgent)
+    adapter.reset(run_id="r", seed=0, virtual_time=None)
+    obs = Observation("o", "user_message", content="one")
+    assert adapter.observe(run_id="r", request_id="a", observation=obs)["count"] == 1
+    adapter.reset(run_id="r", seed=0, virtual_time=None)  # retry of the original reset
+    assert adapter.observe(run_id="r", request_id="a", observation=obs)["count"] == 1
+    assert adapter.observe(run_id="r", request_id="b", observation=obs)["count"] == 2
+    adapter.close(run_id="r")
+    assert not MIBMemoryBackendBase().describe()["capabilities"]["persisted_state"]
+
+
 def test_typescript_sdk_manifest_and_doc_sync_script():
     pkg = json.loads((BASE / "sdk" / "typescript" / "package.json").read_text(encoding="utf-8"))
     assert pkg["name"] == "@ldclabs/mib-sdk"

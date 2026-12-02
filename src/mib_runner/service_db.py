@@ -59,7 +59,6 @@ CREATE TABLE IF NOT EXISTS jobs (
     attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at);
-CREATE INDEX IF NOT EXISTS idx_jobs_status_lease ON jobs(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_submission_cycle ON jobs(submission_id, cycle_id);
 CREATE TABLE IF NOT EXISTS results (
     id TEXT PRIMARY KEY,
@@ -90,6 +89,7 @@ class ServiceDB:
         with self.connect() as con:
             con.executescript(DDL)
             # Additive migrations for existing databases.
+            con.execute("BEGIN IMMEDIATE")
             columns = {r["name"] for r in con.execute("PRAGMA table_info(cycles)")}
             if "transfer_digest" not in columns:
                 con.execute("ALTER TABLE cycles ADD COLUMN transfer_digest TEXT")
@@ -258,6 +258,7 @@ class ServiceDB:
         *,
         worker_id: str,
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
+        attempt: int | None = None,
     ) -> bool:
         """Extend the lease for an active job held by ``worker_id``."""
         now, expires = self._lease_expiry(lease_seconds)
@@ -266,8 +267,9 @@ class ServiceDB:
             cur = con.execute(
                 """UPDATE jobs
                    SET heartbeat_at=?, lease_expires_at=?
-                   WHERE id=? AND status='running' AND lease_owner=?""",
-                (now, expires, jid, worker_id),
+                   WHERE id=? AND status='running' AND lease_owner=? AND lease_expires_at>?
+                     AND (? IS NULL OR attempts=?)""",
+                (now, expires, jid, worker_id, now, attempt, attempt),
             )
             return cur.rowcount == 1
 
@@ -282,19 +284,25 @@ class ServiceDB:
             )
             return int(cur.rowcount)
 
-    def finish_job(self, jid: str, *, result_id: str | None = None, error: str | None = None) -> None:
-        status = "succeeded" if result_id else "failed"
+    def finish_job(self, jid: str, *, worker_id: str, attempt: int,
+                   result: dict[str, Any] | None = None, error: str | None = None) -> bool:
+        """Publish the result and close its live claim in one transaction."""
         with self.connect() as con:
-            con.execute(
+            con.execute("BEGIN IMMEDIATE")
+            now = utc_now()
+            cur = con.execute(
                 """UPDATE jobs
                    SET status=?, completed_at=?, result_id=?, error=?,
                        lease_owner=NULL, lease_expires_at=NULL
-                   WHERE id=?""",
-                (status, utc_now(), result_id, error, jid),
+                   WHERE id=? AND status='running' AND lease_owner=? AND attempts=? AND lease_expires_at>?""",
+                ("succeeded" if result else "failed", now, result["id"] if result else None,
+                 error, jid, worker_id, attempt, now),
             )
-
-    def insert_result(self, row: dict[str, Any]) -> None:
-        with self.connect() as con:
+            if cur.rowcount != 1:
+                return False
+            if result is None:
+                return True
+            row = result
             con.execute(
                 """INSERT INTO results(id,job_id,submission_id,cycle_id,profile_id,score,ci_lower,ci_upper,
                    public_report_path,internal_report_path,public_report_digest,internal_report_digest,
@@ -306,6 +314,7 @@ class ServiceDB:
                  json.dumps(row["attestation"], separators=(",", ":"), ensure_ascii=False),
                  json.dumps(row["attestation_signature"], separators=(",", ":"), ensure_ascii=False), row.get("created_at", utc_now())),
             )
+            return True
 
     def result(self, rid: str) -> dict[str, Any] | None:
         with self.connect() as con:

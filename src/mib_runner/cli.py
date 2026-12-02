@@ -222,8 +222,10 @@ def cmd_benchmark(args) -> int:
     schema = load_json(args.schema)
     report_schema = load_json(args.report_schema) if args.report_schema else None
     profile = load_json(args.profile)
+    checkpoint = getattr(args, "checkpoint", None)
+    checkpoint_files = [f"{checkpoint}.lock.json", f"{checkpoint}.units.jsonl"] if checkpoint else []
     factory = _participant_factory(args, [args.path, args.profile, args.schema, args.report_schema,
-                                           args.output_report, args.output_summary, args.card])
+                                           args.output_report, args.output_summary, args.card, *checkpoint_files])
     seeds = _parse_seeds(args.seeds) if args.seeds is not None else list(profile.get("instance_seeds", [101, 202]))
     repetitions = args.repetitions if args.repetitions is not None else int(profile.get("repetitions", 2))
     boot = args.bootstrap_resamples if args.bootstrap_resamples is not None else int((profile.get("statistics") or {}).get("bootstrap_resamples", 0))

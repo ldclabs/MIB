@@ -10,7 +10,7 @@ export interface MIBMemoryBackend {
   describe(): MemoryBackendDescriptor;
   costSummary(): CostSummary;
   onReset(args: { seed: string | number | null; virtualTime: string | null }): Promise<void> | void;
-  onObserve(args: { observation: Record<string, unknown>; virtualTime: string | null }): Promise<Array<Record<string, unknown>>> | Array<Record<string, unknown>>;
+  onObserve(args: { observation: Record<string, unknown>; virtualTime: string | null }): Promise<Array<Record<string, unknown>> | void> | Array<Record<string, unknown>> | void;
   onRetrieve(args: { query: string; limitChars: number; limitTokens?: number | null; tokenizer: string; virtualTime: string | null }): Promise<{ items: MemoryItem[]; truncated: boolean }> | { items: MemoryItem[]; truncated: boolean };
   onAttention?(args: { virtualTime: string | null; observation?: Record<string, unknown> | null }): Promise<Array<Record<string, unknown>>> | Array<Record<string, unknown>>;
   onExpand?(args: { itemIds: string[]; limitChars: number; limitTokens?: number | null; tokenizer: string; virtualTime: string | null }): Promise<{ items: MemoryItem[]; truncated: boolean }> | { items: MemoryItem[]; truncated: boolean };
@@ -104,6 +104,10 @@ export function serveMemoryBackendHttp(
     }
 
     const op = path.split("/").pop() ?? "";
+    if (!env || typeof env !== "object" || path !== `${prefix}/${op}` || env.mib !== mibVer || env.protocol !== proto) {
+      writeJson(400, { error: "invalid_request" });
+      return;
+    }
     const rid = String(env.run_id ?? "");
     const base = { mib: env.mib ?? mibVer, protocol: env.protocol ?? proto, run_id: rid, request_id: env.request_id ?? "" };
     if (env.operation !== op || !rid) {
@@ -137,12 +141,12 @@ export function serveMemoryBackendHttp(
     const body = (env.body ?? {}) as Record<string, unknown>;
     const vtime = (env.virtual_time ?? null) as string | null;
     try {
-      const out: Record<string, unknown> = { accepted: true, cost_scope: "cumulative_run", costs: inst.costSummary() };
+      const out: Record<string, unknown> = { accepted: true, cost_scope: "cumulative_run" };
       if (op === "reset") {
         await inst.onReset({ seed: (body.seed as string | number | null) ?? null, virtualTime: vtime });
       } else if (op === "observe") {
         const cands = await inst.onObserve({ observation: (body.observation as Record<string, unknown>) ?? {}, virtualTime: vtime });
-        if (proto === "mib-memory-backend/0.2") out.attention_candidates = cands ?? [];
+        if (proto === "mib-memory-backend/0.2" && descTemplate.capabilities.attention && cands) out.attention_candidates = cands;
       } else if (op === "retrieve") {
         const r = await inst.onRetrieve({
           query: String(body.query ?? ""),
@@ -153,7 +157,6 @@ export function serveMemoryBackendHttp(
         });
         out.items = r.items;
         out.truncated = Boolean(r.truncated);
-        out.accounting_complete = Boolean(inst.costSummary().accounting_complete);
       } else if (op === "attention") {
         out.candidates = (await inst.onAttention?.({ virtualTime: vtime, observation: (body.observation as Record<string, unknown> | null) ?? null })) ?? [];
       } else if (op === "expand") {
@@ -166,15 +169,16 @@ export function serveMemoryBackendHttp(
         })) ?? { items: [], truncated: false };
         out.items = r.items;
         out.truncated = Boolean(r.truncated);
-        out.accounting_complete = Boolean(inst.costSummary().accounting_complete);
       } else if (op === "maintain") {
         await inst.onMaintain?.({ budget: (body.budget as string | null) ?? null, virtualTime: vtime });
       } else if (op === "session_boundary") {
         await inst.onSessionBoundary?.({ virtualTime: vtime });
       } else if (op === "export_state") {
-        out.state = (await inst.onExportState?.({ virtualTime: vtime })) ?? "{}";
+        if (!inst.onExportState) throw new Error("export_state not implemented");
+        out.state = await inst.onExportState({ virtualTime: vtime });
       } else if (op === "restore") {
-        await inst.onRestore?.({ state: String(body.state ?? ""), virtualTime: vtime });
+        if (!inst.onRestore) throw new Error("restore not implemented");
+        await inst.onRestore({ state: String(body.state ?? ""), virtualTime: vtime });
       } else if (op === "close") {
         await inst.onClose?.();
         runs.delete(rid);
@@ -183,9 +187,12 @@ export function serveMemoryBackendHttp(
         writeJson(404, { ...base, status: "error", error: { code: "unknown_operation", message: `unsupported operation: ${op}` } });
         return;
       }
-      out.costs = inst.costSummary();
+      const costs = inst.costSummary();
+      out.costs = costs;
+      if (op === "retrieve" || op === "expand") out.accounting_complete = costs.accounting_complete;
       writeJson(200, { ...base, status: "ok", body: out });
     } catch (err) {
+      if (op === "reset") runs.delete(rid);
       writeJson(500, { ...base, status: "error", error: { code: "backend_error", message: String(err) } });
     }
   });

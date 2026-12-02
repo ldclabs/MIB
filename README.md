@@ -142,7 +142,7 @@ It is the **Agent + Memory system as a cross-temporal cognitive system**.
 
 ## What MIB Measures
 
-MIB-Core evaluates six capability dimensions in measurement revision 0.5 (scenario format v0.2, implementation v0.15.0):
+MIB-Core evaluates six capability dimensions in measurement revision 0.5 (scenario format v0.2, implementation v0.15.1):
 
 | Dimension                     | What it asks                                                                                                                            |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |

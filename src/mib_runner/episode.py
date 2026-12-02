@@ -32,6 +32,7 @@ def validate_generated_instances(profile: dict[str, Any], instances: list[dict[s
         rung = inst['rung']
         if (config is None or type(rung) is not int or not 0 <= rung < len(config['ladder'])
                 or inst.get('program') != config['id'] or inst.get('program_version') != config['version']
+                or inst.get('discourse_mode', 'sentence') != profile.get('measurement_regime', {}).get('discourse_mode', 'sentence')
                 or inst.get('interference_count') != config['ladder'][rung]):
             raise ValueError('generated Instance Program/ladder differs from the Profile')
         rungs = units[(inst['template_id'], inst['seed'])]

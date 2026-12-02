@@ -305,6 +305,15 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
             expected_costs = [{"run_id": r["run_id"], "last_snapshot": r.get("adapter_contract", {}).get("reported_costs_last")} for r in runs]
             if participant.get("per_run_costs") != expected_costs or participant.get("total_cost") is not None or participant.get("accounting_complete") is not False:
                 errors.append("participant reported cost summary differs from cumulative/unknown evidence")
+            from .model_clients import TOKEN_BREAKDOWN_FIELDS
+            from .benchmark import efficiency_summary
+            efficiency = report.get("efficiency", {})
+            if any(r.get("usage") for r in runs) or any(k in efficiency for k in ("token_breakdown", *TOKEN_BREAKDOWN_FIELDS)):
+                rebuilt = efficiency_summary(runs)
+                for key in ("token_breakdown", *TOKEN_BREAKDOWN_FIELDS):
+                    check("efficiency." + key, efficiency.get(key), rebuilt.get(key))
+                check("known_usage_subtotals", participant.get("known_usage_subtotals"),
+                      rebuilt["participant_reported"].get("known_usage_subtotals"))
         for inst in instance_rows:
             iid = inst["scenario_instance_id"]
             rr = runs_by_iid.get(iid, [])

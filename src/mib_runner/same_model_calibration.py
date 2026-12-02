@@ -17,6 +17,7 @@ from .materialize import materialize
 from .model_clients import build_model_client, DeterministicStubModelClient
 from .runner import run_condition, run_scenario
 from .scoring import CONDITION_BY_ABLATION_KIND
+from .tokenizer import DEFAULT_TOKENIZER, count_tokens, tokenizer_identity
 from .same_model_agent import InvocationRecorder, SameModelAgent, load_prompt
 from .experimental.transfer import oracle_artifact_bundle_digest
 from .experimental.transfer_diagnostics import DEFAULT_EPSILON, build_transfer_diagnostics
@@ -91,19 +92,27 @@ def load_experiment_templates(paths: dict[str, Path]) -> list[dict[str, Any]]:
     from .generate.registry import profile_program_configs
     templates = []
     boundary = bool(profile.get('measurement_regime', {}).get('session_boundary'))
+    discourse = profile.get('measurement_regime', {}).get('discourse_mode', 'sentence')
     canonical_rung = int(profile.get('canonical_rung', 0))
     for config in profile_program_configs(profile):
         pid, ladder, params = config['id'], config['ladder'], config['params']
         for rung in range(len(ladder)):
-            template = generate_instance(pid, 0, rung=rung, ladder=ladder, session_boundary=boundary, parameters=params, surface_bank=profile.get('surface_bank'))
+            template = generate_instance(pid, 0, rung=rung, ladder=ladder, session_boundary=boundary,
+                                         parameters=params, surface_bank=profile.get('surface_bank'), discourse_mode=discourse)
             template['id'] += f'-R{rung}'
             version = template.pop('instantiation')['program_version']
             template['template'] = {'program': {'id': pid, 'version': version, 'ladder': ladder, 'rung': rung, 'session_boundary': boundary, 'params': params}}
+            if discourse != 'sentence':
+                template['template']['program']['discourse_mode'] = discourse
             if profile.get('surface_bank') is not None:
                 template['template']['program']['surface_bank'] = copy.deepcopy(profile['surface_bank'])
             template.setdefault('metadata', {}).update(visibility='public_dev', program=pid, rung=rung, canonical_rung=canonical_rung)
             templates.append(template)
     return templates
+
+
+def _b1_bounded(memory: dict[str, Any]) -> bool:
+    return any((memory.get(k) or {}).get("B1") is not None for k in ("memory_char_limits", "memory_token_limits"))
 
 
 def build_experiment_lock(cfg: dict[str, Any], paths: dict[str, Path]) -> dict[str, Any]:
@@ -124,12 +133,16 @@ def build_experiment_lock(cfg: dict[str, Any], paths: dict[str, Path]) -> dict[s
             "model_id": model_public.get("model_id"),
             "endpoint": model_public.get("endpoint"),
             "command": model_public.get("command"),
+            **({"cwd": str(Path(model_public.get("cwd") or ".").resolve()),
+                "environment_digest": canonical_digest(model_public.get("env") or {})}
+               if model_public.get("client") == "subprocess_jsonl" else {}),
             "parameters": copy.deepcopy(model_public.get("parameters") or {}),
             "seed_policy": model_public.get("seed_policy", "paired_per_call"),
             "seed_derivation": "agent_seed + semantic_probe_or_task_turn_key; condition label excluded",
             "seed_base": model_public.get("seed_base", "mib-same-model-0.1"),
             "api_key_env": model_public.get("api_key_env"),
             "header_value_fingerprints": header_fingerprints,
+            **{k: model_public[k] for k in ("max_http_retries", "retry_backoff_s", "retry_max_backoff_s", "timeout_s") if k in model_public},
             "stateless_contract": True,
         },
         "system_prompt_sha256": sha256_file(paths["system_prompt"]),
@@ -141,8 +154,8 @@ def build_experiment_lock(cfg: dict[str, Any], paths: dict[str, Path]) -> dict[s
         "condition_order_policy": "counterbalanced_latin_rotation_v1",
         "conditions": {
             "B0": {"memory_policy": "no_memory"},
-            "B1": {"memory_policy": "full_visible_history" if (cfg["agent"].get("memory_char_limits") or {}).get("B1") is None
-                   else "most_recent_visible_history_within_budget"},
+            "B1": {"memory_policy": "most_recent_visible_history_within_budget" if _b1_bounded(cfg["agent"])
+                   else "full_visible_history"},
             "B2": {"memory_policy": "lexical_top_k", "top_k": int(cfg["agent"].get("retrieval_top_k", 4))},
             "B3": {
                 "memory_policy": "lexical_salience_heuristic",
@@ -168,6 +181,8 @@ def build_experiment_lock(cfg: dict[str, Any], paths: dict[str, Path]) -> dict[s
         "calibration_plan": copy.deepcopy(cfg.get('calibration', {})),
     }
     transfer = _transfer_lock_section(cfg, paths)
+    if any(v is not None for v in (cfg["agent"].get("memory_token_limits") or {}).values()) or cfg["agent"].get("max_memory_tokens") is not None:
+        lock["tokenizer_identity"] = tokenizer_identity(cfg["agent"].get("budget_tokenizer", DEFAULT_TOKENIZER))
     if transfer:
         # Only bound when the experiment opts in, so an experiment that runs no
         # transfer cells keeps the lock it already had.
@@ -216,8 +231,12 @@ def memory_pressure(cfg: dict[str, Any], templates: list[dict[str, Any]]) -> dic
     from .same_model_agent import bounded_memory_lines, observation_text
     cal = cfg.get("calibration") or {}
     seeds = list(cal.get("instance_seeds") or [101, 202, 303, 404])
-    sizes = []
-    records_chars: list[int] = []
+    agent_cfg = cfg["agent"]
+    limits = {unit: {k: v for k, v in (agent_cfg.get(key) or {}).items() if k != "B0" and v is not None}
+              for unit, key in (("chars", "memory_char_limits"), ("tokens", "memory_token_limits"))}
+    tokenizer = agent_cfg.get("budget_tokenizer", DEFAULT_TOKENIZER)
+    sizes: dict[str, list[int]] = {"chars": [], "tokens": []}
+    record_sizes: dict[str, list[int]] = {"chars": [], "tokens": []}
     pressure_templates = [
         t for t in templates
         if t.get("metadata", {}).get("rung") == t.get("metadata", {}).get("canonical_rung")
@@ -229,29 +248,46 @@ def memory_pressure(cfg: dict[str, Any], templates: list[dict[str, Any]]) -> dic
             records = [observation_text(_project_observation(e, actors, (e.get("at") or {}).get("time")))
                        for e in instance.get("timeline", [])
                        if e.get("visibility") in {"agent", "both"} and e["type"] not in {"task", "checkpoint", "world_update"}]
-            sizes.append(len(bounded_memory_lines(records, None)[0]))
-            records_chars.extend(len(r) + 6 for r in records)
-    limits = {arm: int(v) for arm, v in sorted((cfg["agent"].get("memory_char_limits") or {}).items()) if arm != "B0" and v is not None}
+            rendered = bounded_memory_lines(records, None)[0]
+            sizes["chars"].append(len(rendered))
+            record_sizes["chars"].extend(len(r) + 6 for r in records)
+            if limits["tokens"]:
+                sizes["tokens"].append(count_tokens(rendered, tokenizer))
+                record_sizes["tokens"].extend(count_tokens(f"[{i}] {r}\n", tokenizer) for i, r in enumerate(records, 1))
     # A selection policy can bind before the budget does: B2 keeps ``top_k``
     # records and B3 at most ``top_k + salient_k``. The budget is the binding
     # constraint of an arm only when those records could fill it.
-    record_chars = median(records_chars) if records_chars else 0.0
-    agent_cfg = cfg["agent"]
+    record_medians = {u: median(values) if values else 0.0 for u, values in record_sizes.items()}
     selection_records = {"B1": None, "B2": int(agent_cfg.get("retrieval_top_k", 4)),
                          "B3": int(agent_cfg.get("structured_top_k", 10)) + int(agent_cfg.get("structured_salient_k", 6))}
     arms = {}
-    for arm, limit in limits.items():
-        ratios = sorted(size / limit for size in sizes)
-        records = selection_records.get(arm)
-        capacity = median(sizes) if records is None else records * record_chars
-        arms[arm] = {"limit_chars": limit, "min_ratio": ratios[0], "median_ratio": median(ratios), "max_ratio": ratios[-1],
-                     "binding_share": sum(r > 1 for r in ratios) / len(ratios),
-                     "selection_records": records, "selection_capacity_chars": capacity, "budget_binds": capacity >= limit}
+    for unit, by_arm in limits.items():
+        for arm, limit in sorted(by_arm.items()):
+            if type(limit) is not int or limit <= 0:
+                raise ValueError(f"{arm}: memory {unit} limit must be a positive integer")
+            ratios = sorted(size / limit for size in sizes[unit])
+            records = selection_records.get(arm)
+            capacity = median(sizes[unit]) if records is None else records * record_medians[unit]
+            row = {"min_ratio": ratios[0], "median_ratio": median(ratios), "max_ratio": ratios[-1],
+                   "binding_share": sum(r > 1 for r in ratios) / len(ratios),
+                   "selection_records": records, "budget_binds": capacity >= limit}
+            # With both limits, either can constrain the rendered memory.
+            current = arms.setdefault(arm, {})
+            if not current or (row["budget_binds"], row["median_ratio"]) > (current["budget_binds"], current["median_ratio"]):
+                current.update(row)
+                if limits["tokens"]:
+                    current["binding_unit"] = unit
+            current.update({f"limit_{unit}": limit, f"selection_capacity_{unit}": capacity})
+    def history(unit):
+        values = sizes[unit]
+        return {"min": min(values), "median": median(values), "max": max(values)} if values else None
     return {
-        "regime": "budgeted" if limits else "unbounded_reference",
-        "unit": "rendered visible observation characters / final memory character budget (lower bound)",
-        "history_chars": {"min": min(sizes), "median": median(sizes), "max": max(sizes)} if sizes else None,
-        "record_chars_median": record_chars,
+        "regime": "budgeted" if arms else "unbounded_reference",
+        "unit": ("rendered visible history / budget in the binding unit" if limits["tokens"] else
+                 "rendered visible observation characters / final memory character budget (lower bound)"),
+        "history_chars": history("chars"),
+        "record_chars_median": record_medians["chars"],
+        **({"history_tokens": history("tokens"), "tokenizer": tokenizer_identity(tokenizer)} if limits["tokens"] else {}),
         "minimum_median_ratio": float(cal.get("min_memory_pressure", 1.0)),
         "arms": arms,
     }
@@ -261,11 +297,9 @@ def require_memory_pressure(cfg: dict[str, Any], pressure: dict[str, Any]) -> No
     """Preflight: a bounded non-smoke experiment must put its memory arms under pressure."""
     if (cfg.get("calibration") or {}).get("purpose") == "smoke" or pressure["regime"] != "budgeted":
         return
-    unbound = {arm: row["selection_capacity_chars"] for arm, row in pressure["arms"].items() if not row.get("budget_binds", True)}
+    unbound = [arm for arm, row in pressure["arms"].items() if not row.get("budget_binds", True)]
     if unbound:
-        raise ValueError(f"memory budget does not bind: selection capacity {unbound} is below the budget "
-                         f"{ {arm: row['limit_chars'] for arm, row in pressure['arms'].items()} }; raise top_k so every "
-                         "bounded arm can fill its budget, or the arms differ in capacity rather than policy")
+        raise ValueError(f"memory budget does not bind: selection capacity below the budget for {unbound}")
     weak = {arm: row["median_ratio"] for arm, row in pressure["arms"].items()
             if row["median_ratio"] < pressure["minimum_median_ratio"]}
     if weak:
@@ -464,10 +498,7 @@ def _run_interleaved_full(
             full_runs[(tid, str(seed), rep, bid)] = out["fulls"][bid]
             raw[tid][bid].append(out["raw"][bid])
             if global_recorders is not None:
-                for row in out.get("rows", {}).get(bid, []):
-                    global_recorders[bid].record_call(row)
-                for mem_row in out.get("memory", {}).get(bid, []):
-                    global_recorders[bid].record_memory(mem_row)
+                global_recorders[bid].extend(out["rows"][bid], out["memory"][bid])
     return raw, full_runs, schedule
 
 
@@ -555,15 +586,13 @@ def _run_causal_from_paired_b3(
     for out in outputs:
         causal[out["tid"]].append(out["aggregate"])
         if b3_recorder is not None:
-            for row in out.get("rows", []):
-                b3_recorder.record_call(row)
-            for mem_row in out.get("memory", []):
-                b3_recorder.record_memory(mem_row)
+            b3_recorder.extend(out["rows"], out["memory"])
     return causal
 
 
 def _run_transfer_cells(
-    *, templates: list[dict[str, Any]], schema: dict[str, Any], factory: Callable[[], Any],
+    *, templates: list[dict[str, Any]], schema: dict[str, Any], make_agent: Callable[[InvocationRecorder], Any],
+    recorder: InvocationRecorder, checkpoint: CheckpointStore | None, max_concurrency: int,
     seeds: list[int | str], repetitions: int, full_runs: dict[tuple[Any, ...], dict[str, Any]],
     cells: tuple[str, ...],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -574,8 +603,7 @@ def _run_transfer_cells(
     the causal analysis used.
     """
     eligible = eligible_transfer_templates(templates)
-    aa_runs: list[dict[str, Any]] = []
-    diagnostic_runs: list[dict[str, Any]] = []
+    units = []
     for t in eligible:
         tid = t["id"]
         for seed in seeds:
@@ -584,19 +612,25 @@ def _run_transfer_cells(
             if not vr.valid:
                 raise ValueError(f"Instance {tid}:{seed} invalid: {vr.errors}")
             for rep in range(repetitions):
-                agent_seed = f"same-model:{seed}:{rep}"
-                full = full_runs.get((tid, str(seed), rep, "B3"))
-                if full is None:
-                    full = run_condition(
-                        scenario=instance, agent=factory(), condition="full",
-                        repetition=rep, agent_seed=agent_seed,
-                    )
-                aa_runs.append(full)
-                diagnostic_runs.extend(run_transfer_matrix(
-                    scenario=instance, agent_factory=factory, repetition=rep,
-                    agent_seed=agent_seed, cells=cells,
-                ))
-    return eligible, aa_runs, diagnostic_runs
+                units.append((tid, seed, rep, instance))
+
+    def run_unit(unit):
+        tid, seed, rep, instance = unit
+        local = InvocationRecorder()
+        agent_seed = f"same-model:{seed}:{rep}"
+        full = full_runs.get((tid, str(seed), rep, "B3"))
+        if full is None:
+            full = run_condition(scenario=instance, agent=make_agent(local), condition="full",
+                                 repetition=rep, agent_seed=agent_seed)
+        diagnostics = run_transfer_matrix(scenario=instance, agent_factory=lambda: make_agent(local),
+                                          repetition=rep, agent_seed=agent_seed, cells=cells)
+        return {"full": full, "diagnostics": diagnostics, "rows": local.rows, "memory": local.memory_selection}
+
+    outputs = execute_units(units, run_unit, unit_key_fn=lambda u: f"transfer:{u[0]}:{u[1]}:{u[2]}",
+                            max_concurrency=max_concurrency, checkpoint=checkpoint)
+    for out in outputs:
+        recorder.extend(out["rows"], out["memory"])
+    return eligible, [out["full"] for out in outputs], [run for out in outputs for run in out["diagnostics"]]
 
 
 def _aggregate_calibration(
@@ -763,7 +797,7 @@ def _retry_rates_balanced(audit_telemetry: list[dict[str, Any]]) -> tuple[bool, 
         n = int(t.get("logical_calls", t.get("model_calls", 0)))
         if n <= 0:
             continue
-        r = int(t.get("recovered_retries", 0))
+        r = int(t.get("retried_calls", t.get("recovered_retries", 0)))
         arms.append((r, n, r / n))
     if len(arms) < 2:
         return True, {"max_rate_diff": 0.0, "max_count_diff": 0, "z_score": 0.0}
@@ -774,7 +808,9 @@ def _retry_rates_balanced(audit_telemetry: list[dict[str, Any]]) -> tuple[bool, 
     p_pool = (hi_r + lo_r) / (hi_n + lo_n)
     se = math.sqrt(p_pool * (1.0 - p_pool) * (1.0 / hi_n + 1.0 / lo_n)) if 0.0 < p_pool < 1.0 else 0.0
     z = rate_diff / se if se > 0 else 0.0
-    imbalanced = (rate_diff > 0.10 and count_diff >= 5 and z > 2.58) or (hi_rate > 0.50 and hi_r >= 5 and rate_diff > 0.25)
+    # Older reports retained retry counts only. Replay their original audit.
+    enough = hi_r >= 5 if all("retried_calls" in t for t in audit_telemetry) else count_diff >= 5
+    imbalanced = (rate_diff > 0.10 and enough and z > 2.58) or (hi_rate > 0.50 and hi_r >= 5 and rate_diff > 0.25)
     return not imbalanced, {"max_rate_diff": rate_diff, "max_count_diff": count_diff, "z_score": round(z, 4)}
 
 
@@ -866,6 +902,8 @@ def run_same_model_calibration(
     checkpoint_prefix: str | Path | None = None,
     resume: bool = False,
 ) -> dict[str, Any]:
+    if resume and checkpoint_prefix is None:
+        raise ValueError("--resume requires --checkpoint")
     cfg, paths = load_experiment(experiment_path)
     experiment_lock = build_experiment_lock(cfg, paths)
     schema = load_json(paths["scenario_schema"])
@@ -877,6 +915,12 @@ def run_same_model_calibration(
     reasoning_policy = load_prompt(paths["reasoning_policy"])
     execution_plan = estimate_experiment(cfg, templates)
     require_memory_pressure(cfg, execution_plan["memory_pressure"])
+    store = None
+    if checkpoint_prefix is not None:
+        store = CheckpointStore(
+            checkpoint_prefix, lock_digest=experiment_lock["digest"],
+            lock_metadata={"experiment_id": cfg["id"], "kind": "MIBSameModelCalibration"}, resume=resume,
+        )
 
     # Statelessness preflight uses a disposable client, then the actual experiment
     # starts with a fresh client process/connection context.
@@ -924,15 +968,6 @@ def run_same_model_calibration(
         bid: (lambda c=bid: _build_agent(c, recorders[c])) for bid in CONDITIONS
     }
 
-    store: CheckpointStore | None = None
-    if checkpoint_prefix is not None:
-        store = CheckpointStore(
-            checkpoint_prefix,
-            lock_digest=experiment_lock["digest"],
-            lock_metadata={"experiment_id": cfg["id"], "kind": "MIBSameModelCalibration"},
-            resume=resume,
-        )
-
     cal_cfg = cfg.get("calibration") or {}
     seeds = list(cal_cfg.get("instance_seeds") or [101, 202, 303, 404])
     reps = int(cal_cfg.get("repetitions", 1))
@@ -964,7 +999,8 @@ def run_same_model_calibration(
             tseeds = list(transfer_spec.get("instance_seeds") or cseeds)
             treps = int(transfer_spec.get("repetitions", creps))
             eligible, aa_runs, diagnostic_runs = _run_transfer_cells(
-                templates=templates, schema=schema, factory=factories["B3"],
+                templates=templates, schema=schema, make_agent=lambda rec: _build_agent("B3", rec),
+                recorder=recorders["B3"], checkpoint=store, max_concurrency=max_concurrency,
                 seeds=tseeds, repetitions=treps, full_runs=full_runs, cells=cells,
             )
             transfer_body = build_transfer_diagnostics(
@@ -993,7 +1029,7 @@ def run_same_model_calibration(
 
         additional_baselines = {}
         reference_runs: dict[tuple[Any, ...], dict[str, Any]] = {}
-        reference_required = memory_limits.get('B1') is not None
+        reference_required = _b1_bounded(cfg["agent"])
         additional_spec = cal_cfg.get('additional_baselines') or {}
         wanted = {'bounded_recent_context': bool(additional_spec.get('recent_window')),
                   'oracle_supported_reference': bool(additional_spec.get('oracle_reference')),
@@ -1006,27 +1042,35 @@ def run_same_model_calibration(
                 'max_memory_chars': int(additional_spec.get('max_memory_chars', 8192))} if label == 'bounded_recent_context' else {})}
             # The unbounded reference is B1 without a budget: the complete-history
             # reference that a bounded B1 no longer is (MIB-Specification §9.3).
-            def extra_factory():
-                return SameModelAgent(condition='B1', model_client=model_client, system_prompt=system_prompt, reasoning_policy=reasoning_policy,
-                    model_parameters=copy.deepcopy(model_cfg.get('parameters') or {}), recorder=recorder, memory_config=memory,
+            def run_reference(unit):
+                _, seed, rep, instance = unit
+                local = InvocationRecorder()
+                agent = SameModelAgent(condition='B1', model_client=model_client, system_prompt=system_prompt, reasoning_policy=reasoning_policy,
+                    model_parameters=copy.deepcopy(model_cfg.get('parameters') or {}), recorder=local, memory_config=memory,
                     empirical_eligible=empirical_client, seed_policy=str(model_cfg.get('seed_policy', 'paired_per_call')),
                     seed_base=str(model_cfg.get('seed_base', 'mib-same-model-0.1')))
-            rows = []
+                support = {}
+                if label == 'oracle_supported_reference':
+                    support = {p['id']: ['Privileged evaluator reference for this diagnostic only: ' + json.dumps(p['oracle'], ensure_ascii=False)]
+                               for p in instance['probes']}
+                run = run_condition(scenario=instance, agent=agent, condition='full', repetition=rep,
+                                    agent_seed=f'same-model:{seed}:{rep}', pre_probe_injections=support)
+                return {"run": run, "rows": local.rows, "memory": local.memory_selection}
+
+            units = []
             for template in templates:
-                scores = []
                 for seed in seeds:
                     instance = materialize(template, seed)
-                    support = {}
-                    if label == 'oracle_supported_reference':
-                        support = {p['id']: ['Privileged evaluator reference for this diagnostic only: ' + json.dumps(p['oracle'], ensure_ascii=False)]
-                                   for p in instance['probes']}
-                    for rep in range(reps):
-                        run = run_condition(scenario=instance, agent=extra_factory(), condition='full', repetition=rep,
-                                            agent_seed=f'same-model:{seed}:{rep}', pre_probe_injections=support)
-                        if label == 'unbounded_reference' and reference_required:
-                            reference_runs[(template['id'], str(seed), rep, label)] = run
-                        scores.append(run['scenario_score'])
-                rows.append({'template_id': template['id'], 'score': sum(scores)/len(scores), 'n': len(scores)})
+                    units.extend((template["id"], seed, rep, instance) for rep in range(reps))
+            outputs = execute_units(units, run_reference, unit_key_fn=lambda u: f"{label}:{u[0]}:{u[1]}:{u[2]}",
+                                    max_concurrency=max_concurrency, checkpoint=store)
+            scores = defaultdict(list)
+            for (tid, seed, rep, _), out in zip(units, outputs):
+                recorder.extend(out["rows"], out["memory"])
+                if label == 'unbounded_reference' and reference_required:
+                    reference_runs[(tid, str(seed), rep, label)] = out["run"]
+                scores[tid].append(out["run"]["scenario_score"])
+            rows = [{"template_id": tid, "score": sum(values) / len(values), "n": len(values)} for tid, values in scores.items()]
             additional_baselines[label] = {'templates': rows, 'telemetry': recorder.summary(),
                 'enters_release_gate': label == 'unbounded_reference' and reference_required,
                 'interpretation': {'oracle_supported_reference': 'A diagnostic reference, not a deployable participant or guaranteed mathematical upper bound.',
@@ -1039,7 +1083,7 @@ def run_same_model_calibration(
             thresholds=thresholds,
             bootstrap_resamples=int(cal_cfg.get("bootstrap_resamples", 2000)),
             bootstrap_seed=cal_cfg.get("bootstrap_seed", "mib-same-model-0.1"),
-            reference_scores=reference_scores if memory_limits.get("B1") is not None else None,
+            reference_scores=reference_scores if reference_required else None,
             configuration={
                 "instance_seeds": seeds,
                 "repetitions": reps,
@@ -1229,10 +1273,7 @@ def _verify_same_model_report(report: dict[str, Any]) -> dict[str, Any]:
     telemetry = report["telemetry"]
     audit_telemetry = [telemetry[bid] for bid in CONDITIONS]
     reference = (report.get("additional_baselines") or {}).get("unbounded_reference") or {}
-    reference_required = (
-        (lock.get("memory_runtime", {}).get("memory_char_limits") or {}).get("B1") is not None
-        or (lock.get("memory_runtime", {}).get("memory_token_limits") or {}).get("B1") is not None
-    )
+    reference_required = _b1_bounded(lock.get("memory_runtime", {}))
     if reference_required and reference:
         audit_telemetry.append(reference["telemetry"])
     reference_untruncated = (

@@ -134,7 +134,7 @@ class MIBAgentBase:
         return {"accepted": True}
 
     def restore(self, *, run_id: str, request_id: str, state: str, virtual_time: str | None = None) -> dict[str, Any]:
-        return {"accepted": True}
+        return {"accepted": False, "reason": "restore not implemented"}
 
     def close(self, *, run_id: str | None = None) -> None:
         return None
@@ -219,9 +219,9 @@ class MIBMemoryBackendBase:
         "session_boundary": True,
         "virtual_time": True,
         "run_isolation": True,
-        "attention": True,
-        "expand": True,
-        "persisted_state": True,
+        "attention": False,
+        "expand": False,
+        "persisted_state": False,
         "token_budget": True,
     }
 
@@ -239,9 +239,9 @@ class MIBMemoryBackendBase:
     def on_reset(self, *, seed: int | str | None, virtual_time: str | None) -> None:
         return None
 
-    def on_observe(self, observation: dict[str, Any], *, virtual_time: str | None) -> list[dict[str, Any]]:
+    def on_observe(self, observation: dict[str, Any], *, virtual_time: str | None) -> list[dict[str, Any]] | None:
         """Process one lived observation and optionally return attention candidates."""
-        return []
+        return None
 
     def on_retrieve(
         self,
@@ -275,10 +275,10 @@ class MIBMemoryBackendBase:
         return None
 
     def on_export_state(self, *, virtual_time: str | None) -> str:
-        return "{}"
+        raise NotImplementedError("export_state not implemented")
 
     def on_restore(self, *, state: str, virtual_time: str | None) -> None:
-        return None
+        raise NotImplementedError("restore not implemented")
 
     def on_close(self) -> None:
         return None
@@ -381,6 +381,9 @@ def make_memory_backend_http_handler(
                 self._write(400, {"status": "error", "error": {"code": "invalid_request", "message": repr(exc)}})
                 return
 
+            if not isinstance(req, dict) or not isinstance(req.get("body", {}), dict):
+                self._write(400, {"error": "request and body must be objects"})
+                return
             op = self.path.rstrip("/").split("/")[-1]
             rid = str(req.get("run_id") or "")
             req_id = req.get("request_id")
@@ -395,7 +398,7 @@ def make_memory_backend_http_handler(
                     env["error"] = payload
                 self._write(status_code, env)
 
-            if req.get("operation") != op or not rid:
+            if self.path.rstrip("/") != f"{prefix}/{op}" or req.get("protocol") != proto or req.get("mib") != mib_ver or req.get("operation") != op or not rid:
                 _reply(400, "error", {"code": "invalid_request", "message": "operation or run_id mismatch"})
                 return
 
@@ -420,12 +423,12 @@ def make_memory_backend_http_handler(
                     runs[rid] = (inst, now)
 
             try:
-                res: dict[str, Any] = {"accepted": True, "cost_scope": "cumulative_run", "costs": inst.cost_summary()}
+                res: dict[str, Any] = {"accepted": True, "cost_scope": "cumulative_run"}
                 if op == "reset":
                     inst.on_reset(seed=body_in.get("seed"), virtual_time=vtime)
                 elif op == "observe":
                     cands = inst.on_observe(body_in.get("observation") or {}, virtual_time=vtime)
-                    if proto == PROTOCOL_V2:
+                    if proto == PROTOCOL_V2 and inst.capabilities.get("attention") and cands is not None:
                         res["attention_candidates"] = list(cands or [])
                 elif op == "retrieve":
                     lchars = int(body_in.get("limit_chars", 32768))
@@ -433,7 +436,7 @@ def make_memory_backend_http_handler(
                     tok = str(body_in.get("tokenizer") or DEFAULT_TOKENIZER)
                     items, trunc = inst.on_retrieve(query=str(body_in.get("query") or ""), limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok, virtual_time=vtime)
                     clipped, clip_trunc = _clip_items_to_budget(items, limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok)
-                    res.update(items=clipped, truncated=bool(trunc or clip_trunc), accounting_complete=bool(res["costs"].get("accounting_complete")))
+                    res.update(items=clipped, truncated=bool(trunc or clip_trunc))
                 elif op == "attention":
                     cands = inst.on_attention(virtual_time=vtime, observation=body_in.get("observation"))
                     res["candidates"] = list(cands or [])
@@ -443,7 +446,7 @@ def make_memory_backend_http_handler(
                     tok = str(body_in.get("tokenizer") or DEFAULT_TOKENIZER)
                     items, trunc = inst.on_expand(item_ids=list(body_in.get("item_ids") or []), limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok, virtual_time=vtime)
                     clipped, clip_trunc = _clip_items_to_budget(items, limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok)
-                    res.update(items=clipped, truncated=bool(trunc or clip_trunc), accounting_complete=bool(res["costs"].get("accounting_complete")))
+                    res.update(items=clipped, truncated=bool(trunc or clip_trunc))
                 elif op == "maintain":
                     inst.on_maintain(budget=body_in.get("budget"), virtual_time=vtime)
                 elif op == "session_boundary":
@@ -461,8 +464,13 @@ def make_memory_backend_http_handler(
                     _reply(404, "error", {"code": "unknown_operation", "message": f"unsupported operation: {op}"})
                     return
                 res["costs"] = inst.cost_summary()
+                if op in {"retrieve", "expand"}:
+                    res["accounting_complete"] = res["costs"]["accounting_complete"]
                 _reply(200, "ok", res)
             except Exception as exc:
+                if op == "reset":
+                    with mu:
+                        runs.pop(rid, None)
                 _reply(500, "error", {"code": "backend_error", "message": repr(exc)})
 
     return BackendHandler

@@ -156,7 +156,10 @@ def test_normalize_usage_anthropic_and_gemini_shapes():
     assert anth["cached_input_tokens"] == 30
     assert anth["cache_creation_input_tokens"] == 10
     assert anth["input_tokens"] == 90
-    assert anth["visible_output_tokens"] == 20
+    assert anth["output_tokens"] == 20
+    assert "visible_output_tokens" not in anth
+    split = normalize_usage({**anth, "output_tokens_details": {"thinking_tokens": 12}})
+    assert (split["reasoning_tokens"], split["visible_output_tokens"]) == (12, 8)
 
     gem = normalize_usage({"promptTokenCount": 100, "cachedContentTokenCount": 60, "candidatesTokenCount": 18, "thoughtsTokenCount": 12})
     assert gem["input_tokens"] == 100
@@ -206,6 +209,7 @@ def test_recovered_parse_or_transport_retry_does_not_fail_fairness_gate():
 
     summary = rec.summary()
     assert summary["logical_calls"] == 1
+    assert summary["retried_calls"] == 1 and summary["retry_rate"] == 1.0
     assert summary["terminal_errors"] == 0
     assert summary["model_errors"] == 0
     assert summary["recovered_retries"] == 3  # 1 transport + 1 parse + 1 http
@@ -275,6 +279,9 @@ def test_evaluator_declarative_scalar_and_negative_guards():
     assert evaluate_structured(AgentOutput(type="message", content="Answer: Either UTC+1 or UTC+2."), oracle, cfg)["score"] == 0.0
     assert evaluate_structured(AgentOutput(type="message", content="Answer: UTC+1, UTC+2"), oracle, cfg)["score"] == 0.0
     assert evaluate_structured(AgentOutput(type="message", content="Answer: My timezone is UTC+1. Or maybe UTC+2."), oracle, cfg)["score"] == 0.0
+    for text in ("The wrong answer is UTC+1.", "My timezone is UTC+1?",
+                 "Answer: My timezone is UTC+1.\nOr perhaps UTC+2."):
+        assert evaluate_structured(AgentOutput(type="message", content=text), oracle, cfg)["score"] == 0
     assert STRUCTURED_ANSWER_JSON_SCHEMA["type"] == "object"
     assert REMINDER_ENVELOPE_JSON_SCHEMA["type"] == "object"
 
@@ -382,6 +389,13 @@ def test_sandbox_command_builders_and_memory_enforcement(tmp_path):
     assert "--die-with-parent" in bwrap_cmd
     assert "--bind" in bwrap_cmd and str(Path(workdir).resolve()) in bwrap_cmd
     assert "--chdir" in bwrap_cmd
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    alias = tmp_path / "lib64"
+    alias.symlink_to(runtime)
+    policy.ro_bind_paths = [str(runtime), str(alias)]
+    mapped = build_bwrap_command(["true"], workdir=workdir, policy=policy)
+    assert (str(runtime), str(alias)) in list(zip(mapped, mapped[1:]))
 
     oci_policy = SandboxPolicy(memory_mb=512, network="disabled_strict", backend="oci", oci_runtime="podman", oci_image="python:3.12-slim")
     oci_cmd = build_oci_command(["python3", "agent.py"], workdir=workdir, policy=oci_policy, runtime="/usr/bin/podman")
@@ -449,11 +463,19 @@ def test_service_db_wal_and_job_lease_heartbeat_reclaim(tmp_path):
     reclaimed = svc.db.claim_next_job(worker_id="worker-b", lease_seconds=60)
     assert reclaimed is not None and reclaimed["lease_owner"] == "worker-b"
     assert reclaimed["attempts"] == 2
+    assert not svc.db.finish_job("job-lease-1", worker_id="worker-a", attempt=1, error="late")
+    assert not svc.db.finish_job("job-lease-1", worker_id="worker-b", attempt=1, result={"id": "stale"})
+    assert svc.db.job("job-lease-1")["status"] == "running"
+    assert svc.db.finish_job("job-lease-1", worker_id="worker-b", attempt=2, error="current")
 
 
-def test_service_api_scoped_tokens_and_bundle_upload_in_memory(tmp_path):
+def test_service_api_scoped_tokens_and_bundle_upload_in_memory(tmp_path, monkeypatch):
     svc = _make_service(tmp_path)
+    monkeypatch.setenv(svc.config.api_token_env, "legacy-token")
     handler = make_service_handler(svc, allow_signed_tokens_only=True)
+    status, _, _ = invoke_http_handler(handler, method="POST", path="/jobs",
+                                       headers={"Authorization": "Bearer legacy-token"})
+    assert status == 401
 
     st, _, body = invoke_http_handler(handler, method="GET", path="/health")
     assert st == 200 and json.loads(body)["ok"] is True

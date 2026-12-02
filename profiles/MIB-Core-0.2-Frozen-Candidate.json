@@ -2,7 +2,7 @@
   "mib": "0.2",
   "kind": "BenchmarkProfile",
   "id": "MIB-Core-0.2-Frozen-Candidate",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "High-power generated MIB-Core frozen candidate: seven programs across 12 independent seeds with stratified paired permutation inference, pooled-plus-positive-dimension dependence gating, and o200k_base token budgeting. Remains official=false until multi-model real-LLM calibration completes.",
   "track": "integrated_agent",
   "scale": "MIB-M",

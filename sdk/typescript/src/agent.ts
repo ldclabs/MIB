@@ -32,7 +32,8 @@ export interface AgentHostOptions {
 }
 
 export class AgentHost {
-  private readonly sessions = new Map<string, { agent: MIBAgent; touchedAt: number }>();
+  private readonly sessions = new Map<string, { agent: MIBAgent; touchedAt: number; replies: Map<string, ProtocolEnvelope> }>();
+  private readonly pending = new Map<string, Promise<ProtocolEnvelope>>();
   private readonly ttlMs: number | null;
   private readonly maxSessions: number;
 
@@ -45,7 +46,7 @@ export class AgentHost {
     if (this.ttlMs === null) return;
     const now = performance.now();
     for (const [runId, entry] of this.sessions.entries()) {
-      if (now - entry.touchedAt > this.ttlMs) {
+      if (!this.pending.has(runId) && now - entry.touchedAt > this.ttlMs) {
         this.sessions.delete(runId);
         void Promise.resolve(entry.agent.close?.({ runId })).catch(() => undefined);
       }
@@ -53,6 +54,34 @@ export class AgentHost {
   }
 
   async dispatch(req: ProtocolEnvelope): Promise<ProtocolEnvelope> {
+    this.evictExpired();
+    const rid = req.run_id;
+    const key = JSON.stringify([req.operation, req.request_id]);
+    const perform = async () => {
+      const session = this.sessions.get(rid);
+      const cached = session?.replies.get(key);
+      if (session && cached) {
+        session.touchedAt = performance.now();
+        return cached;
+      }
+      const reply = await this.dispatchOnce(req);
+      const current = this.sessions.get(rid);
+      if (current) {
+        current.touchedAt = performance.now();
+        if (req.request_id && reply.status === "ok") current.replies.set(key, reply);
+      }
+      return reply;
+    };
+    const next = (this.pending.get(rid) ?? Promise.resolve()).then(perform);
+    this.pending.set(rid, next);
+    try {
+      return await next;
+    } finally {
+      if (this.pending.get(rid) === next) this.pending.delete(rid);
+    }
+  }
+
+  private async dispatchOnce(req: ProtocolEnvelope): Promise<ProtocolEnvelope> {
     const base = {
       mib: req.mib ?? "0.1",
       protocol: req.protocol ?? "mib-agent/0.1",
@@ -64,7 +93,6 @@ export class AgentHost {
     const vtime = (req.virtual_time ?? null) as string | null;
 
     try {
-      this.evictExpired();
       if (op === "describe") {
         return { ...base, status: "ok", body: this.factory().describe() as unknown as Record<string, unknown> };
       }
@@ -78,7 +106,7 @@ export class AgentHost {
           return { ...base, status: "error", error: { code: "capacity_exceeded", message: "maxActiveSessions reached" } };
         }
         const agent = this.factory();
-        this.sessions.set(base.run_id, { agent, touchedAt: performance.now() });
+        this.sessions.set(base.run_id, { agent, touchedAt: performance.now(), replies: new Map() });
         const out = await agent.reset({
           runId: base.run_id,
           seed: (body.seed as string | number | null) ?? null,
@@ -88,6 +116,7 @@ export class AgentHost {
       }
       const entry = this.sessions.get(base.run_id);
       if (!entry) {
+        if (op === "close") return { ...base, status: "ok", body: { closed: true } };
         return { ...base, status: "error", error: { code: "unknown_run_id", message: `Unknown run_id: ${base.run_id}` } };
       }
       entry.touchedAt = performance.now();
@@ -105,7 +134,7 @@ export class AgentHost {
           input: (body.input as Record<string, unknown>) ?? {},
           virtualTime: vtime,
         });
-        return { ...base, status: "ok", body: { output } };
+        return { ...base, status: "ok", body: { interaction_id: body.interaction_id, output } };
       }
       if (op === "act") {
         const result: ActStep = agent.act
@@ -120,24 +149,24 @@ export class AgentHost {
               virtualTime: vtime,
             })
           : { type: "abstention", content: "act not implemented" };
-        return { ...base, status: "ok", body: { result } };
+        return { ...base, status: "ok", body: { task_id: body.task_id, result } };
       }
       if (op === "maintain") {
         const out = agent.maintain
           ? await agent.maintain({ runId: base.run_id, requestId: base.request_id, budget: (body.budget as string | null) ?? null, virtualTime: vtime })
-          : { accepted: true };
+          : { accepted: false };
         return { ...base, status: "ok", body: out as unknown as Record<string, unknown> };
       }
       if (op === "session_boundary") {
         const out = agent.sessionBoundary
           ? await agent.sessionBoundary({ runId: base.run_id, requestId: base.request_id, virtualTime: vtime })
-          : { accepted: true };
+          : { accepted: false };
         return { ...base, status: "ok", body: out as unknown as Record<string, unknown> };
       }
       if (op === "restore") {
         const out = agent.restore
           ? await agent.restore({ runId: base.run_id, requestId: base.request_id, state: String(body.state ?? ""), virtualTime: vtime })
-          : { accepted: true };
+          : { accepted: false };
         return { ...base, status: "ok", body: out as unknown as Record<string, unknown> };
       }
       if (op === "close") {
@@ -147,6 +176,7 @@ export class AgentHost {
       }
       return { ...base, status: "error", error: { code: "unknown_operation", message: `Unsupported operation: ${op}` } };
     } catch (err) {
+      if (op === "reset") this.sessions.delete(base.run_id);
       return { ...base, status: "error", error: { code: "agent_error", message: String(err) } };
     }
   }
@@ -211,7 +241,7 @@ export function serveAgentHttp(
       writeJson(400, { status: "error", error: { code: "invalid_request", message: String(err) } });
       return;
     }
-    if (payload.operation !== op) {
+    if (!payload || typeof payload !== "object" || payload.operation !== op || !payload.run_id) {
       writeJson(400, { status: "error", error: { code: "invalid_request", message: "URL operation mismatch" } });
       return;
     }

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
 from .types import ActStep, AgentOutput, Observation
@@ -34,6 +34,15 @@ def error_response(request: dict[str, Any], code: str, message: str, retryable: 
     }
 
 
+@dataclass(slots=True)
+class _Session:
+    agent: Any
+    last_active: float
+    pending: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    replies: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+
+
 class AgentHost:
     """Protocol host that gives every run_id its own Agent instance.
 
@@ -60,10 +69,14 @@ class AgentHost:
         self.max_active_sessions = int(max_active_sessions)
         self._clock = clock
         self._lock = threading.Lock()
-        self.agents: dict[str, Any] = {}
-        self._last_active: dict[str, float] = {}
+        self._sessions: dict[str, _Session] = {}
         self.evicted_sessions: int = 0
         self.descriptor = agent_factory().describe()
+
+    @property
+    def agents(self) -> dict[str, Any]:
+        with self._lock:
+            return {rid: session.agent for rid, session in self._sessions.items()}
 
     @staticmethod
     def _close_instance(agent: Any, run_id: str) -> None:
@@ -81,11 +94,9 @@ class AgentHost:
         current = self._clock() if now is None else now
         expired: list[tuple[str, Any]] = []
         with self._lock:
-            for rid in list(self.agents):
-                last = self._last_active.get(rid, current)
-                if current - last > self.session_ttl_seconds:
-                    expired.append((rid, self.agents.pop(rid)))
-                    self._last_active.pop(rid, None)
+            for rid, session in list(self._sessions.items()):
+                if session.pending == 0 and current - session.last_active > self.session_ttl_seconds:
+                    expired.append((rid, self._sessions.pop(rid).agent))
             self.evicted_sessions += len(expired)
         for rid, agent in expired:
             try:
@@ -104,44 +115,54 @@ class AgentHost:
                 return error_response(request, "invalid_request", "run_id is required")
             now = self._clock()
             self.evict_expired(now=now)
+            with self._lock:
+                session = self._sessions.get(run_id)
+                if session is None:
+                    if op == "close":
+                        return ok_response(request, {"closed": True})
+                    if op != "reset":
+                        return error_response(request, "invalid_state", "run_id has not been reset")
+                    if len(self._sessions) >= self.max_active_sessions:
+                        return error_response(request, "capacity_exceeded", "max active sessions exceeded", retryable=True)
+                    session = self._sessions[run_id] = _Session(self.agent_factory(), now)
+                session.pending += 1
+            try:
+                with session.lock:
+                    key = (op, request.get("request_id"))
+                    if key[1] and key in session.replies:
+                        return session.replies[key]
+                    if self._sessions.get(run_id) is not session:
+                        return error_response(request, "invalid_state", "session closed")
+                    if op == "reset" and session.replies:
+                        self._close_instance(session.agent, run_id)
+                        session.agent = self.agent_factory()
+                        session.replies.clear()
+                    reply = self._dispatch_session(request, session.agent)
+                    if op == "close" or (op == "reset" and not (reply.get("body") or {}).get("accepted")):
+                        with self._lock:
+                            self._sessions.pop(run_id)
+                        if op == "reset":
+                            self._close_instance(session.agent, run_id)
+                    elif key[1]:
+                        session.replies[key] = reply
+                    return reply
+            finally:
+                with self._lock:
+                    session.pending -= 1
+                    session.last_active = self._clock()
+        except Exception as exc:
+            return error_response(request, "internal_error", repr(exc), retryable=False)
+
+    def _dispatch_session(self, request: dict[str, Any], agent: Any) -> dict[str, Any]:
+        try:
+            op, run_id = request["operation"], request["run_id"]
             body = request.get("body") or {}
             vt = request.get("virtual_time")
             if op == "reset":
-                replaced = None
-                with self._lock:
-                    if run_id in self.agents:
-                        replaced = self.agents.pop(run_id)
-                        self._last_active.pop(run_id, None)
-                    elif len(self.agents) >= self.max_active_sessions:
-                        return error_response(
-                            request,
-                            "capacity_exceeded",
-                            f"max active sessions ({self.max_active_sessions}) exceeded",
-                            retryable=True,
-                        )
-                    agent = self.agent_factory()
-                    self.agents[run_id] = agent
-                    self._last_active[run_id] = now
-                if replaced is not None:
-                    try:
-                        self._close_instance(replaced, run_id)
-                    except Exception:
-                        pass
-                result = agent.reset(run_id=run_id, seed=body.get("seed"), virtual_time=body.get("virtual_time") or vt)
-                return ok_response(request, result)
+                return ok_response(request, agent.reset(run_id=run_id, seed=body.get("seed"), virtual_time=body.get("virtual_time") or vt))
             if op == "close":
-                with self._lock:
-                    agent = self.agents.pop(run_id, None)
-                    self._last_active.pop(run_id, None)
-                if agent is not None:
-                    self._close_instance(agent, run_id)
+                self._close_instance(agent, run_id)
                 return ok_response(request, {"closed": True})
-            with self._lock:
-                agent = self.agents.get(run_id)
-                if agent is not None:
-                    self._last_active[run_id] = now
-            if agent is None:
-                return error_response(request, "invalid_state", "run_id has not been reset")
             rid = request.get("request_id") or "req"
             if op == "observe":
                 o = body["observation"]

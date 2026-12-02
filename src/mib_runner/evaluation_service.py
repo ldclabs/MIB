@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
 import secrets
+import tempfile
 import threading
 import traceback
 import uuid
@@ -181,17 +183,15 @@ class EvaluationService:
         if len(files) > MAX_BUNDLE_FILES:
             raise ValueError(f"bundle exceeds max file count ({MAX_BUNDLE_FILES})")
 
-        bundle_digest = digest_json({"spec": spec, "files": sorted(files.keys())}).split(":", 1)[1][:16]
-        bundle_dir = (self.config.artifact_root / "submission_bundles" / sid / bundle_digest).resolve()
-        bundle_dir.mkdir(parents=True, exist_ok=True)
+        contents = {"submission.json": (json.dumps(spec, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()}
         total_bytes = 0
         for rel, entry in files.items():
             rel_str = str(rel)
             if not rel_str or os.path.isabs(rel_str) or Path(rel_str).is_absolute() or ".." in Path(rel_str).parts:
                 raise ValueError(f"invalid relative bundle file path: {rel_str!r}")
-            target = (bundle_dir / rel_str).resolve()
-            if target == bundle_dir or bundle_dir not in target.parents:
-                raise ValueError(f"bundle file escapes bundle directory: {rel_str!r}")
+            name = Path(rel_str).as_posix()
+            if name == "." or name in contents:
+                raise ValueError(f"reserved or duplicate bundle path: {rel_str!r}")
             if isinstance(entry, str):
                 raw_bytes = entry.encode("utf-8")
             elif isinstance(entry, dict) and entry.get("encoding") == "base64" and isinstance(entry.get("content"), str):
@@ -201,13 +201,24 @@ class EvaluationService:
             total_bytes += len(raw_bytes)
             if total_bytes > MAX_BUNDLE_BYTES:
                 raise ValueError(f"bundle payload exceeds {MAX_BUNDLE_BYTES} bytes")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(raw_bytes)
+            contents[name] = raw_bytes
 
-        spec_file = bundle_dir / "submission.json"
-        spec_file.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        parent = self.config.artifact_root / "submission_bundles" / sid
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as staging:
+            staged = Path(staging) / "bundle"
+            for name, data in contents.items():
+                target = staged / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            bundle_dir = parent / tree_digest(staged).removeprefix("sha256:")
+            try:
+                staged.rename(bundle_dir)
+            except OSError as exc:
+                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                    raise
         return self._register_resolved_submission(
-            spec_file,
+            bundle_dir / "submission.json",
             display_name=display_name,
             owner=owner,
             track=track,
@@ -278,6 +289,9 @@ class EvaluationService:
         # `mib.transfer_diagnostics.v1`.
         manifest["result_family"]=result_family(cycle["profile_id"])
         manifest['runner_source_digest'] = runner_source_digest()
+        spec_dir = Path(submission["spec_path"]).parent
+        if spec_dir.is_relative_to(self.config.artifact_root / "submission_bundles"):
+            manifest["submission_bundle_digest"] = tree_digest(spec_dir)
         # Bind the evaluator-private transfer metadata by digest, never by value.
         # A silent post-enqueue edit to Ability support, an oracle artifact, or a
         # transfer relation then breaks manifest verification.
@@ -317,6 +331,8 @@ class EvaluationService:
         sub=self.db.submission(job["submission_id"]); cycle=self.db.cycle(job["cycle_id"])
         spec=load_submission_spec(sub["spec_path"])
         if digest_json({k:v for k,v in spec.items() if not k.startswith("_")}) != manifest["submission_spec_digest"]: raise RuntimeError("submission spec changed after job enqueue")
+        if "submission_bundle_digest" in manifest and tree_digest(Path(sub["spec_path"]).parent) != manifest["submission_bundle_digest"]:
+            raise RuntimeError("submission bundle changed after job enqueue")
         if tree_digest(cycle["store_path"]) != manifest["private_store_digest"]: raise RuntimeError("private evaluation store changed after job enqueue")
         if file_digest(cycle["profile_path"]) != manifest["profile_digest"]: raise RuntimeError("profile changed after job enqueue")
         for key, path in (("scenario_schema_digest", self.config.scenario_schema), ("report_schema_digest", self.config.report_schema)):
@@ -379,18 +395,21 @@ class EvaluationService:
         if not job:return {"status":"idle","backend":worker_backend}
         started=utc_now()
         stop_heartbeat = threading.Event()
-        heartbeat_interval = max(1.0, float(lease_seconds) / 3.0)
+        heartbeat_interval = max(1, lease_seconds) / 3.0
         def _heartbeat() -> None:
             while not stop_heartbeat.wait(heartbeat_interval):
                 try:
-                    if not self.db.renew_job_lease(job["id"], worker_id=wid, lease_seconds=lease_seconds):
+                    if not self.db.renew_job_lease(job["id"], worker_id=wid, lease_seconds=lease_seconds,
+                                                   attempt=job["attempts"]):
                         return
                 except Exception:
                     return
         hb_thread = threading.Thread(target=_heartbeat, daemon=True)
         hb_thread.start()
         try:
-            execution=self.execute_claimed_job(job); rid="result_"+uuid.uuid4().hex[:20]; outdir=self.config.artifact_root/job["id"]; outdir.mkdir(parents=True,exist_ok=True)
+            execution=self.execute_claimed_job(job); rid="result_"+uuid.uuid4().hex[:20]
+            outdir = self.config.artifact_root / job["id"] / rid
+            outdir.mkdir(parents=True)
             internal_path=outdir/"internal.report.json"; public_path=outdir/"public.report.json"; card_path=outdir/"capability-card.md"
             internal_path.write_text(json.dumps(execution["internal_report"],indent=2,ensure_ascii=False)+"\n",encoding="utf-8")
             public_path.write_text(json.dumps(execution["public_report"],indent=2,ensure_ascii=False)+"\n",encoding="utf-8")
@@ -405,13 +424,15 @@ class EvaluationService:
             jsonschema.Draft202012Validator(load_json(self.config.result_attestation_schema)).validate(att)
             attsig=sign_json_ed25519(att,self.result_key,context="mib-service-result-attestation/v1")
             (outdir/"result-attestation.json").write_text(json.dumps({"attestation":att,"signature":attsig},indent=2,ensure_ascii=False)+"\n",encoding="utf-8")
-            self.db.insert_result({"id":rid,"job_id":job["id"],"submission_id":job["submission_id"],"cycle_id":job["cycle_id"],"profile_id":att["profile_id"],"score":score,
+            result = {"id":rid,"job_id":job["id"],"submission_id":job["submission_id"],"cycle_id":job["cycle_id"],"profile_id":att["profile_id"],"score":score,
                 "ci_lower":cirow.get("lower"),"ci_upper":cirow.get("upper"),"public_report_path":str(public_path),"internal_report_path":str(internal_path),
-                "public_report_digest":pub_digest,"internal_report_digest":int_digest,"attestation":att,"attestation_signature":attsig})
-            self.db.finish_job(job["id"],result_id=rid)
+                "public_report_digest":pub_digest,"internal_report_digest":int_digest,"attestation":att,"attestation_signature":attsig}
+            if not self.db.finish_job(job["id"], worker_id=wid, attempt=job["attempts"], result=result):
+                raise RuntimeError("job lease lost before result publication")
             return {"status":"succeeded","job_id":job["id"],"result_id":rid,"score":score,"public_report":str(public_path),"capability_card":str(card_path)}
         except Exception as exc:
-            self.db.finish_job(job["id"],error="".join(traceback.format_exception_only(type(exc),exc)).strip())
+            self.db.finish_job(job["id"], worker_id=wid, attempt=job["attempts"],
+                               error="".join(traceback.format_exception_only(type(exc),exc)).strip())
             return {"status":"failed","job_id":job["id"],"error":repr(exc)}
         finally:
             stop_heartbeat.set()

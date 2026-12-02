@@ -5,7 +5,7 @@ Runner, evaluators, calibration harness, and evaluation service for MIB.
 single source for every version string emitted into reports and artifacts.
 """
 
-__version__ = "0.15.0"
+__version__ = "0.15.1"
 
 # Benchmark specification version, independent of the implementation version.
 MIB_VERSION = "0.2"

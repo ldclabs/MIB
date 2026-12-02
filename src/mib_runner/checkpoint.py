@@ -58,23 +58,12 @@ class CheckpointStore:
                     f"checkpoint lock digest mismatch: expected {self.lock_digest}, "
                     f"found {saved.get('lock_digest')} in {self.lock_path}"
                 )
-        elif not resume:
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-            _fsync_write_text(
-                self.lock_path,
-                json.dumps(
-                    {"lock_digest": self.lock_digest, "metadata": lock_metadata or {}},
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                )
-                + "\n",
-            )
-            # Starting a fresh non-resume run clears any stale unit file at the same prefix.
-            if self.units_path.exists():
-                self.units_path.unlink()
         else:
-            # resume=True when no checkpoint exists yet initializes a fresh lock cleanly.
+            if resume and self.units_path.exists():
+                raise CheckpointError("checkpoint ledger has no matching lock")
+            # Clear old evidence before publishing a new lock, even if interrupted.
+            self.units_path.parent.mkdir(parents=True, exist_ok=True)
+            self.units_path.write_bytes(b"")
             _fsync_write_text(
                 self.lock_path,
                 json.dumps(
@@ -91,28 +80,25 @@ class CheckpointStore:
         with self._mu:
             if not self.units_path.exists():
                 return {}
-            raw_lines = self.units_path.read_text(encoding="utf-8").splitlines()
             completed: dict[str, Any] = {}
-            valid_lines: list[str] = []
-            for idx, line in enumerate(raw_lines):
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                    if not isinstance(row, dict) or "unit_key" not in row or "payload" not in row:
-                        raise ValueError("malformed unit record")
-                except Exception as exc:
-                    if idx == len(raw_lines) - 1:
-                        # Tolerate an incomplete final line from a mid-write crash.
+            # A newline commits a whole UTF-8 JSON record. Iterating bytes also
+            # preserves Unicode line separators inside payload strings.
+            with self.units_path.open("rb+") as ledger:
+                offset = 0
+                for idx, line in enumerate(ledger, 1):
+                    if not line.endswith(b"\n"):
+                        ledger.truncate(offset)
+                        os.fsync(ledger.fileno())
                         self.recovered_truncated_tail = True
                         break
-                    raise CheckpointError(
-                        f"corrupted checkpoint line {idx + 1} in {self.units_path}: {exc}"
-                    ) from exc
-                completed[str(row["unit_key"])] = row["payload"]
-                valid_lines.append(line)
-            if self.recovered_truncated_tail:
-                _fsync_write_text(self.units_path, ("\n".join(valid_lines) + "\n") if valid_lines else "")
+                    offset += len(line)
+                    try:
+                        row = json.loads(line)
+                        if not isinstance(row, dict) or "unit_key" not in row or "payload" not in row:
+                            raise ValueError("malformed unit record")
+                    except ValueError as exc:
+                        raise CheckpointError(f"corrupted checkpoint line {idx} in {self.units_path}: {exc}") from exc
+                    completed[str(row["unit_key"])] = row["payload"]
             return completed
 
     def record_unit(self, unit_key: str, payload: Any) -> None:
@@ -159,20 +145,23 @@ def execute_units(
     if not pending:
         return results
 
+    def run_pending(key: str, unit: T) -> R:
+        result = worker(unit)
+        if checkpoint is not None:
+            checkpoint.record_unit(key, result)
+        return result
+
     if workers == 1 or len(pending) == 1:
         for idx, key, unit in pending:
-            res = worker(unit)
-            if checkpoint is not None:
-                checkpoint.record_unit(key, res)
-            results[idx] = res
+            results[idx] = run_pending(key, unit)
         return results
 
     with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
-        future_map = {pool.submit(worker, unit): (idx, key) for idx, key, unit in pending}
-        for fut in as_completed(future_map):
-            idx, key = future_map[fut]
-            res = fut.result()
-            if checkpoint is not None:
-                checkpoint.record_unit(key, res)
-            results[idx] = res
+        future_map = {pool.submit(run_pending, key, unit): idx for idx, key, unit in pending}
+        try:
+            for fut in as_completed(future_map):
+                results[future_map[fut]] = fut.result()
+        finally:
+            for future in future_map:
+                future.cancel()
     return results

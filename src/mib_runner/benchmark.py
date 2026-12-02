@@ -13,6 +13,7 @@ from . import __version__, PACK_REPORT_VERSION, MEASUREMENT_REVISION
 from .adapter_contract import digest as contract_digest
 from .checkpoint import CheckpointStore, execute_units
 from .legacy.static_v01 import load_templates, materialize_static_templates  # noqa: F401
+from .model_clients import TOKEN_BREAKDOWN_FIELDS
 from .materialize import materialize
 from .report import pair_warnings, strip_extensions_for_report
 from .runner import run_scenario
@@ -371,13 +372,6 @@ def efficiency_summary(runs: list[dict[str, Any]]) -> dict[str, Any]:
             "probe_latency_ms_max": latencies[-1],
         })
     reported: dict[str, float] = defaultdict(float)
-    breakdown_keys = (
-        "uncached_input_tokens",
-        "cached_input_tokens",
-        "cache_creation_input_tokens",
-        "reasoning_tokens",
-        "visible_output_tokens",
-    )
     for r in runs:
         for key, value in (r.get("usage") or {}).items():
             if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -388,12 +382,11 @@ def efficiency_summary(runs: list[dict[str, Any]]) -> dict[str, Any]:
                               for r in runs]}}
     if reported:
         out["participant_reported"]["known_usage_subtotals"] = dict(reported)
-        breakdown = {k: int(reported[k]) if float(reported[k]).is_integer() else reported[k]
-                     for k in breakdown_keys if k in reported}
+        breakdown = {k: (reported[k] if all(type((r.get("usage") or {}).get(k)) in (int, float) for r in runs)
+                         else None) for k in TOKEN_BREAKDOWN_FIELDS if k in reported}
         if breakdown:
             out["token_breakdown"] = breakdown
-            for k, v in breakdown.items():
-                out[k] = int(v) if isinstance(v, (int, float)) and float(v).is_integer() else v
+            out.update({k: v for k, v in breakdown.items() if v is not None})
     return out
 
 
@@ -656,13 +649,16 @@ def execute_plan(
     ]
 
     store: CheckpointStore | None = None
+    if resume and checkpoint_prefix is None:
+        raise ValueError("--resume requires --checkpoint")
     if checkpoint_prefix is not None:
         lock_payload = {
-            "profile_id": profile.get("id"),
-            "profile_version": profile.get("version"),
-            "instances": [instance_key(inst) for inst in instances],
-            "repetitions": repetitions,
+            "profile_digest": contract_digest(profile),
+            "runner_source_digest": runner_source_digest(),
+            "instance_digests": [contract_digest(inst) for inst in instances],
+            "units_digest": contract_digest([(instance_key(inst), rep, seed) for inst, rep, seed in units]),
             "include_ablations": bool(include_ablations),
+            "transfer_matrix": transfer_diagnostics and transfer_matrix,
             "session_isolation": isolation,
             "descriptor_digest": contract_digest(descriptor),
         }
@@ -686,7 +682,12 @@ def execute_plan(
         )
         _, _, notes = validate_causal_pairs(runs)
         unit_warnings = pair_warnings(runs[0]["scenario_instance_id"], notes)
-        return {"runs": runs, "warnings": unit_warnings}
+        output = {"runs": runs, "warnings": unit_warnings}
+        if transfer_diagnostics and transfer_matrix:
+            from .experimental.transfer_matrix import run_transfer_matrix
+            output["diagnostics"] = run_transfer_matrix(scenario=instance, agent_factory=agent_factory,
+                                                        repetition=rep, agent_seed=agent_seed)
+        return output
 
     unit_outputs = execute_units(
         units,
@@ -724,14 +725,7 @@ def execute_plan(
         # all_runs would move condition_scores, causal pair sets, and execution
         # counts, and a supplemental diagnostic must never do that.
         from .experimental.transfer_diagnostics import build_transfer_diagnostics
-        from .experimental.transfer_matrix import run_transfer_matrix_pack
-
-        if transfer_matrix:
-            diagnostic_runs = run_transfer_matrix_pack(
-                instances=instances,
-                agent_factory=agent_factory,
-                repetitions=repetitions,
-            )
+        diagnostic_runs = [run for unit in unit_outputs for run in unit.get("diagnostics", [])]
         td_payload = build_transfer_diagnostics(
             templates=templates,
             runs=all_runs,
@@ -795,7 +789,7 @@ def run_benchmark_pack(
         descriptor=descriptor,
         unsupported=unsupported,
         repetitions=repetitions,
-        agent_seed_fn=lambda inst, rep: f"{(inst.get('instantiation') or {}).get('seed', instance_seeds[0])}:{rep}",
+        agent_seed_fn=lambda inst, rep: f"{instance_seeds[0] if len(instance_seeds) == 1 else inst['instantiation']['seed']}:{rep}",
         include_ablations=include_ablations,
         bootstrap_resamples=bootstrap_resamples,
         bootstrap_seed=bootstrap_seed,

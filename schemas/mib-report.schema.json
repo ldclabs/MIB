@@ -2356,6 +2356,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "uncached_input_tokens": {"type": "integer", "minimum": 0},
+        "cached_input_tokens": {"type": "integer", "minimum": 0},
+        "cache_creation_input_tokens": {"type": "integer", "minimum": 0},
+        "reasoning_tokens": {"type": "integer", "minimum": 0},
+        "visible_output_tokens": {"type": "integer", "minimum": 0},
         "model_input_tokens": {
           "type": "integer",
           "minimum": 0

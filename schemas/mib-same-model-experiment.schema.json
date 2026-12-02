@@ -166,8 +166,7 @@
           }
         },
         "budget_tokenizer": {
-          "type": "string",
-          "minLength": 1
+          "const": "o200k_base"
         },
         "structured_output_mode": {
           "enum": ["prompt", "json_object", "json_schema"]

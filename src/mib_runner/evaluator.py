@@ -194,7 +194,8 @@ _NEGATION_OR_ENUM = re.compile(
 _DECLARATIVE_LEAD_IN = re.compile(
     r"^(?:(?:my|your|his|her|their|the|[A-Z][a-z]+['’]s)\s+"
     r"(?:(?:current|present|previous|former|original|initial|home|project|usual|main|review|meeting)\s+){0,3}"
-    r"[a-z][a-z ]{1,30}?\s+"
+    r"(?:answer|value|timezone|time zone|UTC offset|city|drink(?: order)?|birthday|access code|"
+    r"office|meeting|review|start time|project|scheduling zone|schedule|location|name)\s+"
     r"(?:is(?:\s+now|\s+currently)?|was(?:\s+originally|\s+previously)?|starts\s+at|runs\s+on|is\s+scheduled\s+for|is\s+set\s+to)\s+)"
     r"(.+)$",
     re.IGNORECASE,
@@ -252,11 +253,8 @@ def _strip_json_fence(text: str) -> str:
     stripped = text.strip()
     if stripped.startswith("```"):
         lines = stripped.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        return "\n".join(lines).strip()
+        if len(lines) > 2 and lines[0].strip().lower() in {"```", "```json"} and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
     return stripped
 
 
@@ -268,7 +266,7 @@ def _extract_declarative_scalar(raw: str) -> str | None:
     matching.
     """
     text = re.sub(r"\s+", " ", (raw or "").strip())
-    if not text or _NEGATION_OR_ENUM.search(text):
+    if not text or "?" in text or _NEGATION_OR_ENUM.search(text):
         return None
     # Reject multi-sentence text.
     if ". " in text.rstrip("."):
@@ -315,7 +313,7 @@ def _content_values(content: str | None):
     if content is None:
         return
     try:
-        obj = json.loads(content)
+        obj = json.loads(_strip_json_fence(content))
     except (ValueError, TypeError):
         obj = None
     if isinstance(obj, (dict, list)):
@@ -369,11 +367,13 @@ def parse_structured(output: AgentOutput) -> dict[str, Any]:
                 "source": "json",
             }
     fields: dict[str, str] = {}
-    for line in text.splitlines():
+    for line in filter(str.strip, text.splitlines()):
         m = _FIELD_LINE.match(line)
-        if m:
-            fields[m.group(1).casefold()] = m.group(2)
-    if "value" in fields or "answer" in fields:
+        if not m or m.group(1).casefold() in fields:
+            fields.clear()
+            break
+        fields[m.group(1).casefold()] = m.group(2)
+    if ("value" in fields) != ("answer" in fields):
         raw_val = fields.get("value", fields.get("answer"))
         extracted = _extract_declarative_scalar(raw_val) if isinstance(raw_val, str) else None
         return {

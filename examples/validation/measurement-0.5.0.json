@@ -1,7 +1,7 @@
 {
-  "implementation": "0.15.0",
+  "implementation": "0.15.1",
   "measurement_revision": "0.5.0",
-  "runner_source_digest": "sha256:cf2d456ea80b625997aaee710aa57e2ac64e1b522e66def45905613ee5182fa2",
+  "runner_source_digest": "sha256:5edb68365eccaa4f1ee45e4aee87935db9961457318ead567710c8461d06bf4c",
   "empirical": false,
   "release_eligible": false,
   "results": [
@@ -230,34 +230,34 @@
       "minimum_median_ratio": 4.0,
       "arms": {
         "B1": {
-          "limit_chars": 3500,
           "min_ratio": 3.9611428571428573,
           "median_ratio": 4.176285714285714,
           "max_ratio": 4.396857142857143,
           "binding_share": 1.0,
           "selection_records": null,
-          "selection_capacity_chars": 14617,
-          "budget_binds": true
+          "budget_binds": true,
+          "limit_chars": 3500,
+          "selection_capacity_chars": 14617
         },
         "B2": {
-          "limit_chars": 3500,
           "min_ratio": 3.9611428571428573,
           "median_ratio": 4.176285714285714,
           "max_ratio": 4.396857142857143,
           "binding_share": 1.0,
           "selection_records": 30,
-          "selection_capacity_chars": 4140,
-          "budget_binds": true
+          "budget_binds": true,
+          "limit_chars": 3500,
+          "selection_capacity_chars": 4140
         },
         "B3": {
-          "limit_chars": 3500,
           "min_ratio": 3.9611428571428573,
           "median_ratio": 4.176285714285714,
           "max_ratio": 4.396857142857143,
           "binding_share": 1.0,
           "selection_records": 32,
-          "selection_capacity_chars": 4416,
-          "budget_binds": true
+          "budget_binds": true,
+          "limit_chars": 3500,
+          "selection_capacity_chars": 4416
         }
       }
     },

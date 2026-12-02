@@ -389,11 +389,13 @@ Use `mib run` with a Scenario, generated Profile, same-model configuration, memo
 
 For same-model calibration reports, verification checks the experiment lock, recomputes fairness from retained telemetry and audit evidence, and checks release counts against the template gate rows and model identity. It establishes aggregate consistency only: these reports do not retain raw model outputs, lifecycle receipts or per-Instance causal evidence for independent replay.
 
-The fixed-model calibration and runtime memory-backend adapters support acknowledged session boundaries. Execution rejects a Profile that requires reconstruction from `persisted_state` before contacting the model.
+Fixed-model calibration supports acknowledged session boundaries. For backend comparisons, a Profile can request reconstruction when the v0.2 backend declares `persisted_state`.
 
 The optional `observe_decision_types` routes business-model observation decisions by public observation type. All observations still reach memory formation. The same declared router applies to every memory arm and never reads probe, relevance, oracle, or trigger labels.
 
 # 14. Implementation 0.15.0 Protocol & Measurement Enhancements
+
+Implementation 0.15.1 computes pooled dependence by averaging each Instance's dimension effects and then averaging within and across fixed Program strata. Each Instance receives one draw or sign flip. Frozen Candidate Profile 0.6.1 uses this correction. Token-bounded Track A experiments record the tokenizer implementation in their lock. Bounding B1 in either characters or tokens makes the separate unbounded arm the full-history admission reference.
 
 Implementation **0.15.0** keeps core measurement revision **0.5.0** and backward verification of earlier reports intact while adding the following backward-compatible protocol, statistical, and engineering extensions:
 

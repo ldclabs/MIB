@@ -20,6 +20,7 @@ class ReferenceGraphMemoryBackend(MIBMemoryBackendBase):
     backend_name = "MIB Reference SDK Backend v0.2"
     backend_version = "0.2.0"
     identity = {"engine": "lexical-in-memory-v0.2", "storage": "ephemeral"}
+    capabilities = {**MIBMemoryBackendBase.capabilities, "attention": True, "expand": True, "persisted_state": True}
 
     def on_reset(self, *, seed, virtual_time) -> None:
         self.records: list[dict[str, Any]] = []

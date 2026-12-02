@@ -361,8 +361,7 @@
               ]
             },
             "budget_tokenizer": {
-              "type": "string",
-              "minLength": 1
+              "const": "o200k_base"
             },
             "discourse_mode": {
               "enum": [

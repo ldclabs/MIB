@@ -153,12 +153,11 @@ def _bwrap_supported() -> bool:
     if os.name != "posix" or not sys.platform.startswith("linux") or not shutil.which("bwrap"):
         return False
     try:
-        r = subprocess.run(
-            ["bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "true"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
+        with tempfile.TemporaryDirectory() as workdir:
+            r = subprocess.run(
+                build_bwrap_command(["/usr/bin/true"], workdir=workdir, policy=SandboxPolicy()),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+            )
         return r.returncode == 0
     except Exception:
         return False
@@ -184,7 +183,7 @@ def _unshare_basic_supported() -> bool:
         return False
     try:
         r = subprocess.run(
-            ["unshare", "--user", "--map-root-user", "--mount", "--net", "true"],
+            ["unshare", "--user", "--map-root-user", "--mount", "--net", "--ipc", "true"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=2,
@@ -194,12 +193,13 @@ def _unshare_basic_supported() -> bool:
         return False
 
 
-def _cgroup_v2_supported() -> bool:
+def _cgroup_v2_supported(env: dict[str, str]) -> bool:
     if os.name != "posix" or not sys.platform.startswith("linux") or not shutil.which("systemd-run"):
         return False
     try:
         r = subprocess.run(
-            ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=64M", "true"],
+            wrap_cgroup_v2_memory(["true"], memory_mb=64),
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=3,
@@ -246,12 +246,13 @@ def build_bwrap_command(
         if not p.exists():
             continue
         resolved = str(p.resolve())
-        if resolved in seen:
+        destination = str(p.absolute())
+        if destination in seen:
             continue
         if _overlaps_hidden(p, policy.hide_paths) is not None:
             continue
-        seen.add(resolved)
-        cmd.extend(["--ro-bind", resolved, resolved])
+        seen.add(destination)
+        cmd.extend(["--ro-bind", resolved, destination])
     cmd.extend(["--", *command])
     return cmd
 
@@ -426,7 +427,7 @@ def spawn_sandboxed_stdio(
         _stage(workdir, stage, policy)
 
         want_isolation = policy.network in {"disabled_best_effort", "disabled_strict"}
-        cmd = list(command)
+        launcher: list[str] = []
         net_isolated = False
         fs_isolated = False
         chosen_backend = "none"
@@ -446,22 +447,21 @@ def spawn_sandboxed_stdio(
                         raise SandboxPolicyError("strict OCI container isolation unavailable")
                     warnings.append("OCI runtime/image unavailable; using resource/environment isolation only.")
                 else:
-                    cmd = build_oci_command(cmd, workdir=workdir, policy=policy, runtime=runtime)
+                    launcher = build_oci_command([], workdir=workdir, policy=policy, runtime=runtime)
                     net_isolated = True
                     fs_isolated = True
                     chosen_backend = "oci"
                     memory_enforcement = "oci_cgroup"
-            elif policy.backend in {"auto", "bwrap"} and _namespace_supported() and _bwrap_supported():
+            elif policy.backend in {"auto", "bwrap"} and _bwrap_supported():
                 extra_ro = [str(Path(sys.prefix).resolve()), str(Path(sys.base_prefix).resolve())]
-                cmd = build_bwrap_command(cmd, workdir=workdir, policy=policy, extra_ro_paths=extra_ro)
+                launcher = build_bwrap_command([], workdir=workdir, policy=policy, extra_ro_paths=extra_ro)
                 net_isolated = True
                 fs_isolated = True
                 chosen_backend = "bwrap"
-            elif policy.backend in {"auto", "unshare"} and _namespace_supported():
-                pid_ipc = _unshare_pid_ipc_supported()
+            elif policy.backend in {"auto", "unshare"} and ((pid_ipc := _unshare_pid_ipc_supported()) or _unshare_basic_supported()):
                 if not pid_ipc:
                     warnings.append("unshare --pid --fork --mount-proc unavailable; falling back to basic mount/net/ipc namespaces.")
-                cmd, fs_isolated = build_unshare_command(cmd, policy=policy, pid_ipc_proc=pid_ipc)
+                launcher, fs_isolated = build_unshare_command([], policy=policy, pid_ipc_proc=pid_ipc)
                 net_isolated = True
                 chosen_backend = "unshare"
                 if policy.hide_paths and not fs_isolated:
@@ -471,18 +471,21 @@ def spawn_sandboxed_stdio(
             else:
                 warnings.append("User/mount/network namespace unavailable; using resource/environment isolation only.")
 
+        child_env = _clean_env(policy, env)
+        manager_env = _clean_env(policy, None)
+        for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+            if key in os.environ:
+                manager_env[key] = os.environ[key]
         if chosen_backend != "oci":
             if policy.memory_limit_mode == "cgroup_v2":
-                if _cgroup_v2_supported():
-                    cmd = wrap_cgroup_v2_memory(cmd, memory_mb=policy.memory_mb)
+                if _cgroup_v2_supported(manager_env):
                     memory_enforcement = "cgroup_v2"
                 elif policy.network == "disabled_strict":
                     raise SandboxPolicyError("cgroups v2 physical memory enforcement unavailable")
                 else:
                     warnings.append("cgroups v2 physical memory unavailable; memory_mb is advisory.")
             elif policy.memory_limit_mode == "auto":
-                if _cgroup_v2_supported():
-                    cmd = wrap_cgroup_v2_memory(cmd, memory_mb=policy.memory_mb)
+                if _cgroup_v2_supported(manager_env):
                     memory_enforcement = "cgroup_v2"
                 elif sys.platform.startswith("linux"):
                     apply_rlimit_as = True
@@ -502,6 +505,15 @@ def spawn_sandboxed_stdio(
             else:
                 memory_enforcement = "advisory"
 
+        if chosen_backend in {"bwrap", "unshare"} or memory_enforcement == "cgroup_v2":
+            # Apply participant variables after the supervisor and namespace setup.
+            participant = ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in child_env.items()), *command]
+            cmd = [*launcher, *participant]
+            child_env = manager_env
+        else:
+            cmd = [*launcher, *command]
+        if memory_enforcement == "cgroup_v2":
+            cmd = wrap_cgroup_v2_memory(cmd, memory_mb=policy.memory_mb)
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -510,7 +522,7 @@ def spawn_sandboxed_stdio(
             text=True,
             bufsize=1,
             cwd=workdir,
-            env=_clean_env(policy, env),
+            env=child_env,
             preexec_fn=_preexec(policy, apply_rlimit_as=apply_rlimit_as) if os.name == "posix" else None,
         )
         return SandboxProcess(

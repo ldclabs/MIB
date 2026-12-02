@@ -93,6 +93,8 @@ class HiddenEvalStore:
             raise HiddenStoreError('generated store Programs, parameters or ladder differ from the Profile')
         if bool(profile.get('measurement_regime', {}).get('session_boundary')) != bool(self.manifest.get('session_boundary')):
             raise HiddenStoreError('generated store session regime differs from the Profile')
+        if profile.get('measurement_regime', {}).get('discourse_mode', 'sentence') != self.manifest.get('discourse_mode', 'sentence'):
+            raise HiddenStoreError('generated store discourse mode differs from the Profile')
 
     def load_templates(self, schema: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
         templates = []
@@ -106,9 +108,11 @@ class HiddenEvalStore:
                 boundary = bool(self.manifest.get('session_boundary'))
                 template = generate_instance(config['id'], 0, rung=0, ladder=config['ladder'],
                                              session_boundary=boundary, parameters=config['params'],
-                                             surface_bank=surface_bank)
+                                             surface_bank=surface_bank, discourse_mode=self.manifest.get('discourse_mode', 'sentence'))
                 template.pop('instantiation')
                 template['template'] = {'program': {**config, 'session_boundary': boundary}}
+                if 'discourse_mode' in self.manifest:
+                    template['template']['program']['discourse_mode'] = self.manifest['discourse_mode']
                 if surface_bank is not None:
                     template['template']['program']['surface_bank'] = copy.deepcopy(surface_bank)
                 vr = validate_scenario(template, schema)
@@ -152,7 +156,8 @@ class HiddenEvalStore:
                     for rung in range(len(config['ladder'])):
                         inst = generate_instance(config['id'], seed, rung=rung, ladder=config['ladder'],
                                                  session_boundary=bool(self.manifest.get('session_boundary')),
-                                                 parameters=config['params'], surface_bank=surface_bank)
+                                                 parameters=config['params'], surface_bank=surface_bank,
+                                                 discourse_mode=self.manifest.get('discourse_mode', 'sentence'))
                         inst['instantiation']['seed'] = alias
                         vr = validate_scenario(inst, schema)
                         if not vr.valid:

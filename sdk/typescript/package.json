@@ -1,6 +1,6 @@
 {
   "name": "@ldclabs/mib-sdk",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Zero-dependency TypeScript SDK for MIB Track B Agent Adapters (mib-agent/0.1) and Track A Memory Backends (mib-memory-backend/0.2).",
   "type": "module",
   "main": "./dist/index.js",
@@ -17,7 +17,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

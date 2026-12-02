@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=docs/MIB-Leaderboard-Evaluation-Service.md sha256=24fddf34310bf7c0ee87365f1e024dcd689a5ba749099243c0f6498ad6468131 -->
+<!-- mib-doc-sync: source=docs/MIB-Leaderboard-Evaluation-Service.md sha256=ca7399199876eeb3c93454740169c5e5fce75365cbf02bd44429f00449eca9d1 -->
 # MIB 排行榜与评测服务规范
 
 > 已针对实现版本 0.10.0 更新。外部 Agent 任务服务仅接收 Track B 提交；受控的 Track A 使用评测方掌控的同模型测试框架。生成的私有存储清单列出各程序（Programs）、参数、实例数、默认阶梯以及可选的程序级阶梯覆盖。其有效的程序级阶梯必须与评测 Profile、参数以及会话机制完全一致。执行过程还会验证实例的干扰计数以及完整的程序各阶梯档位覆盖。私有生成种子在 Agent reset 之前会被替换为带密钥的别名。任务签名还会额外绑定可执行 Python 源码摘要。
@@ -429,6 +429,8 @@ mib-service verify-attestation-file \
 - **SQLite 并发与防僵尸租约**：`ServiceDB` 默认启用 `PRAGMA journal_mode=WAL` 与 `PRAGMA busy_timeout=5000`，为 `jobs` 表新增原子租约列（`lease_owner`、`lease_expires_at`、`heartbeat_at`、`attempts`），支持过期租约自动回收（`reclaim_expired_leases`）、`POST /jobs/<id>/heartbeat` 及 `worker_once` 后台心跳续期。
 - **细粒度 Ed25519 签名凭证与受控 Bundle 上传**：`service_signing` 支持签发带权限作用域的 Ed25519 令牌（`mibtok_v1.*`，作用域含 `submissions:write`、`jobs:write`、`worker:run`、`compare:run`、`admin`），同时兼容旧版静态 Bearer Token；`POST /submissions` 支持自包含 Bundle 上传，并在未显式配置 `submission_root` 时拒绝通过 HTTP 传入服务端本地 `spec_path`（返回 `403 local_path_forbidden`）。
 - **白名单沙箱与物理内存限制**：`sandbox.py` 新增 `bubblewrap`（`bwrap`）白名单根文件系统挂载、Rootless OCI（`podman`/`docker`，`--memory` 与 `--network=none`）、加固版 `unshare`（补齐 `--pid --ipc --fork --mount-proc`）以及 cgroups v2 物理内存限制（`systemd-run --user --scope -p MemoryMax=...`），避免 `RLIMIT_AS` 误杀 V8/Node.js、JVM、Go、Rust 等预留大虚拟地址空间的外部 Agent。
+
+使用 `mib-service serve --signed-tokens-only` 可仅接受带作用域的签名凭证。上传包内每个文件的内容都绑定到签名任务清单。只有持有当前租约的工作进程可以发布结果。
 
 面向大规模多租户生产环境仍需增补的部署事项：
 

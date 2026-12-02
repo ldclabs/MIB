@@ -421,6 +421,8 @@ Implementation **0.15.0** hardens the reference evaluation service and sandbox o
 - **Scoped Ed25519 API tokens & controlled bundle uploads**: `service_signing` issues compact Ed25519-signed scoped credentials (`mibtok_v1.*` with `submissions:write`, `jobs:write`, `worker:run`, `compare:run`, `admin`) alongside the legacy static bearer token. `POST /submissions` accepts self-contained submission bundles and refuses raw server-local `spec_path` over HTTP unless `submission_root` is explicitly configured (`403 local_path_forbidden`).
 - **Whitelist sandbox & physical memory limits**: `sandbox.py` supports `bubblewrap` (`bwrap`) whitelist rootfs mounts, rootless OCI (`podman`/`docker`) with `--memory` and `--network=none`, hardened Linux `unshare` (`--pid --ipc --fork --mount-proc`), and cgroups v2 physical memory caps (`systemd-run --user --scope -p MemoryMax=...`) so runtimes that reserve large virtual address spaces (V8/Node.js, JVM, Go, Rust) are not killed by `RLIMIT_AS`.
 
+Run `mib-service serve --signed-tokens-only` to accept scoped credentials exclusively. For uploaded bundles, the signed job manifest binds the contents of every file. Workers publish results only while holding the current lease.
+
 Remaining deployment tasks outside the reference service scope:
 
 ```text
