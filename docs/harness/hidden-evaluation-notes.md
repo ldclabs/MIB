@@ -243,7 +243,7 @@ process-group termination
 
 For hidden evaluation, the private evaluation store path is automatically added to the filesystem hide list.
 
-The reference implementation uses a private mount namespace and covers hidden evaluator directories with `tmpfs` before launching the submission.
+Bubblewrap exposes only the mounted runtime and submission files. The `unshare` backend masks evaluator directories with `tmpfs` and individual files with `/dev/null`. Both backends use `/usr/bin/prlimit` from util-linux inside the namespace to set the submission's process limit.
 
 The report records actual enforcement:
 
@@ -294,10 +294,11 @@ The evaluator's private Scenario files are never staged.
 ```bash
 export MIB_EVAL_KEY='replace-with-evaluator-secret'
 
+python examples/submissions/prepare_stdio_fixture.py reference-stdio service/artifacts/reference-stdio
 PYTHONPATH=src python -m mib_runner.cli evaluate-hidden \
   fixtures/private-eval-store-demo \
   --profile profiles/MIB-Core-0.1-Hidden-M4-Demo.json \
-  --submission examples/submissions/reference-stdio.json \
+  --submission service/artifacts/reference-stdio/reference-stdio.json \
   --schema schemas/mib-scenario.schema.json \
   --report-schema schemas/mib-report.schema.json \
   --cycle cycle-2026-08 \

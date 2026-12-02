@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import shutil
+import sqlite3
+import subprocess
+import sys
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -59,12 +61,15 @@ def test_job_manifest_signature_rejects_tamper():
 @pytest.mark.skipif(not SANDBOX_AVAILABLE, reason=SANDBOX_REASON)
 def test_service_job_result_attestation_and_leaderboard(tmp_path):
     svc=make_service(tmp_path); store,profile=tiny_store(tmp_path)
-    svc.register_submission(EXAMPLES/'submissions/reference-stdio.json',display_name='Reference',owner='MIB',smoke_test=False)
+    bundle = tmp_path / 'submission'
+    subprocess.run([sys.executable, str(EXAMPLES / 'submissions/prepare_stdio_fixture.py'),
+                    'reference-stdio', str(bundle)], check=True)
+    svc.register_submission(bundle / 'reference-stdio.json',display_name='Reference',owner='MIB',smoke_test=False)
     svc.register_cycle('cycle-test',store_path=store,profile_path=profile,activate=True)
     job=svc.enqueue('mib-reference-fixture-stdio')
     assert svc.verify_job_manifest(job['id'])
     result=svc.worker_once()
-    assert result['status']=='succeeded'
+    assert result['status']=='succeeded', result.get('error')
     checked=svc.verify_result_attestation(result['result_id'])
     assert checked['valid']
     board=svc.leaderboard()

@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=docs/harness/evaluation-service-notes.md sha256=15458f5821b74a54b1effb6f93337b5d49617ae3c196c3c1e6dca751f3f2c643 -->
+<!-- mib-doc-sync: source=docs/harness/evaluation-service-notes.md sha256=3f6cb1c1593d6bbc3b684d5e68b76ff1933e6557b35707e8b78f63dca45bc188 -->
 # MIB 评测服务工程说明
 
 **适用范围：** 排行榜 / 评测服务（Leaderboard / Evaluation Service）
@@ -129,9 +129,12 @@ mib-service --config examples/service/service-config.json init
 
 ## 6. 注册 Agent 提交规范
 
+先将参考夹具打包到同一目录，工作进程即可从该目录暂存声明的文件。
+
 ```bash
+python examples/submissions/prepare_stdio_fixture.py reference-stdio service/artifacts/reference-stdio
 mib-service --config examples/service/service-config.json register-submission \
-  examples/submissions/reference-stdio.json \
+  service/artifacts/reference-stdio/reference-stdio.json \
   --name 'Reference Fixture'
 ```
 

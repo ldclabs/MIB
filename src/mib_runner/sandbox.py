@@ -127,7 +127,7 @@ def _mb(n) -> int:
     return max(1, int(n)) * 1024 * 1024
 
 
-def _preexec(policy: SandboxPolicy, *, apply_rlimit_as: bool | None = None):
+def _preexec(policy: SandboxPolicy, *, apply_rlimit_as: bool | None = None, apply_nproc: bool = True):
     import resource
 
     # RLIMIT_AS is unusable on macOS and can prematurely kill runtimes (V8/JVM/
@@ -143,7 +143,7 @@ def _preexec(policy: SandboxPolicy, *, apply_rlimit_as: bool | None = None):
         resource.setrlimit(resource.RLIMIT_CPU, (policy.cpu_seconds, policy.cpu_seconds + 1))
         resource.setrlimit(resource.RLIMIT_FSIZE, (_mb(policy.file_size_mb), _mb(policy.file_size_mb)))
         resource.setrlimit(resource.RLIMIT_NOFILE, (policy.nofile, policy.nofile))
-        if hasattr(resource, "RLIMIT_NPROC"):
+        if apply_nproc and hasattr(resource, "RLIMIT_NPROC"):
             resource.setrlimit(resource.RLIMIT_NPROC, (policy.nproc, policy.nproc))
 
     return fn
@@ -505,9 +505,14 @@ def spawn_sandboxed_stdio(
             else:
                 memory_enforcement = "advisory"
 
-        if chosen_backend in {"bwrap", "unshare"} or memory_enforcement == "cgroup_v2":
+        in_namespace = chosen_backend in {"bwrap", "unshare"}
+        if in_namespace or memory_enforcement == "cgroup_v2":
             # Apply participant variables after the supervisor and namespace setup.
             participant = ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in child_env.items()), *command]
+            if in_namespace:
+                # During namespace creation RLIMIT_NPROC still counts the host
+                # runner's threads. Install both limits before the participant execs.
+                participant = ["/usr/bin/prlimit", f"--nproc={policy.nproc}:{policy.nproc}", "--", *participant]
             cmd = [*launcher, *participant]
             child_env = manager_env
         else:
@@ -523,7 +528,7 @@ def spawn_sandboxed_stdio(
             bufsize=1,
             cwd=workdir,
             env=child_env,
-            preexec_fn=_preexec(policy, apply_rlimit_as=apply_rlimit_as) if os.name == "posix" else None,
+            preexec_fn=_preexec(policy, apply_rlimit_as=apply_rlimit_as, apply_nproc=not in_namespace) if os.name == "posix" else None,
         )
         return SandboxProcess(
             proc,

@@ -173,16 +173,23 @@ def test_namespace_sandbox_hides_evaluator_storage_when_supported(tmp_path):
     manifest = str((PRIVATE_EVAL_STORE_DEMO / "manifest.private.json").resolve())
     secret = tmp_path / 'private-profile.json'
     secret.write_text('private', encoding='utf-8')
-    policy = SandboxPolicy(network="disabled_strict", hide_paths=[store, str(secret)], memory_mb=512, cpu_seconds=10)
+    policy = SandboxPolicy(network="disabled_strict", hide_paths=[store, str(secret)], memory_mb=512, cpu_seconds=10, nproc=1)
     box = spawn_sandboxed_stdio(
         ["python3", "-c",
-         f"import os; print('hidden' if not os.path.exists({manifest!r}) and open({str(secret)!r}).read() == '' else 'visible', flush=True)"],
+         "from pathlib import Path\n"
+         "import resource\n"
+         f"assert not Path({manifest!r}).exists()\n"
+         f"secret = Path({str(secret)!r})\n"
+         "assert not secret.exists() or secret.read_bytes() == b''\n"
+         "print(resource.getrlimit(resource.RLIMIT_NPROC))"],
         policy=policy,
     )
     try:
         assert box.network_isolated is True
         assert box.filesystem_isolated is True
-        assert box.process.stdout.readline().strip() == "hidden"
+        stdout, stderr = box.process.communicate(timeout=10)
+        assert box.process.returncode == 0, stderr
+        assert stdout.strip() == "(1, 1)"
     finally:
         box.terminate()
 

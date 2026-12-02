@@ -118,9 +118,12 @@ The output contains public Ed25519 keys and `key_id` values that should be pinne
 
 ## Register submissions
 
+Prepare the reference fixture inside one directory so the worker can stage its declared files.
+
 ```bash
+python examples/submissions/prepare_stdio_fixture.py reference-stdio service/artifacts/reference-stdio
 mib-service --config examples/service/service-config.json register-submission \
-  examples/submissions/reference-stdio.json \
+  service/artifacts/reference-stdio/reference-stdio.json \
   --name 'Reference Fixture'
 ```
 

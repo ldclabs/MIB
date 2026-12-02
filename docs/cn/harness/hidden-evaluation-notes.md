@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=docs/harness/hidden-evaluation-notes.md sha256=65b58b50da1cc63f346c3c2bdb88b63ea69cf1473536440c239c90922d44d892 -->
+<!-- mib-doc-sync: source=docs/harness/hidden-evaluation-notes.md sha256=c8c7c920ad4906ba62d51f0c7f6deb9352a110ecc3b2eef50adad2dec291a6ef -->
 # MIB 隐藏评测基础设施工程说明
 
 **适用范围：** 隐藏黑盒评测基础设施、延迟采样探针机制、外部智能体传输协议与提交沙箱隔离。
@@ -178,8 +178,10 @@ PYTHONPATH=src python -m mib_runner.cli agent-smoke-test \
 - 系统资源配额限制；
 - 干净的白名单环境变量；
 - 临时工作目录与代码暂存（Staging）；
-- **私有评测路径物理遮蔽（私有挂载命名空间下通过 tmpfs 覆盖隐藏）**；
+- 私有评测路径遮蔽。bubblewrap 仅挂载运行环境和提交文件，`unshare` 使用 `tmpfs` 遮蔽目录、使用 `/dev/null` 遮蔽单个文件；
 - 进程组级彻底回收与清理。
+
+两种后端均在命名空间内使用 util-linux 的 `/usr/bin/prlimit` 设置提交进程的数量上限。
 
 报告中如实记录实际隔离生效状态：
 
@@ -207,10 +209,11 @@ PYTHONPATH=src python -m mib_runner.cli agent-smoke-test \
 ```bash
 export MIB_EVAL_KEY='replace-with-evaluator-secret'
 
+python examples/submissions/prepare_stdio_fixture.py reference-stdio service/artifacts/reference-stdio
 PYTHONPATH=src python -m mib_runner.cli evaluate-hidden \
   fixtures/private-eval-store-demo \
   --profile profiles/MIB-Core-0.1-Hidden-M4-Demo.json \
-  --submission examples/submissions/reference-stdio.json \
+  --submission service/artifacts/reference-stdio/reference-stdio.json \
   --schema schemas/mib-scenario.schema.json \
   --report-schema schemas/mib-report.schema.json \
   --cycle cycle-2026-08 \
