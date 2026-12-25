@@ -128,3 +128,14 @@ The pilot estimates **482 condition runs** and **at least 2,257 business-model c
 - **Chinese mirrors** (`docs/cn/`, `README_cn.md`) are synchronized with measurement revision 0.5.0.
 
 Review, implementation and regression validation: **Claude Opus 5.5** (Anthropic), 2026-09-23; third review and its implementation: **Claude Fable 5.1** (Anthropic), 2026-09-24. No subagents were used.
+
+## Implementation 0.16.0 (Measurement Revision 0.6.0 Protocol & Cognitive Overhaul)
+
+Implementation **0.16.0** advances measurement revision to **0.6.0**, pack reports to **0.7.0**, and memory-backend reports to **0.3.0** (preserving full verification of historical `0.1.0`–`0.6.0` pack reports and `0.1.0`–`0.2.1` backend reports):
+
+| Area | Implemented in 0.16.0 |
+| --- | --- |
+| Unified v0.2 wire contracts | `mib-agent/0.2` + `mib-memory-backend/0.2` with `schemas/wire/*.schema.json`; unified `capabilities.persisted_state` + `export_state`/`restore`; `StdioMemoryBackend` JSONL transport; `capabilities.artifact_introspection` (`AO` Formation Efficiency); Python & zero-dep TS SDK parity (`MemoryBackendHost` locks, in-flight TTL guard, idempotency cache, `o200k_base@mib-ref-v1` token clipper). |
+| Kernel digest & Multi-Arm Track A | `measurement_kernel_digest()` decoupled from peripheral tooling; single-decision `1.0x` cumulative multi-hop memory budget cap; `persisted_state` enabled in `same_model_calibration`; `backend_benchmark` `0.3.0` supporting `baseline_arms: ["B0", "B1", "B2", "B3"]`, Latin rotation, `memory_pressure` preflight, `retry_rate_balanced`, and `paired_comparisons`. |
+| Cognitive `v2` mechanisms | Fixed cross-interference coreference in `discourse.py`; aligned `MIB-Core-0.2-Frozen-Candidate` to `[0, 100, 1000]` (`canonical_rung: 2`); high-entropy anti-dedup distractors; symptom-feedback causal state machine `mib.causal_pipeline.v2` (`mib.causal_workflow.v2`, `mib.causal_transfer.v2`); virtual-clock deadline & conjunctive prospective memory (`mib.prospective_temporal.v2`); enforced `max_persisted_bytes`/`max_persisted_tokens` storage budgets (`mib.budgeted_retention.v2`, `MIB-Core-0.3-NextGen-Dev`, `MIB-Core-0.3-Session-Budgeted-Dev`). |
+| Epistemic calibration & retention | `rubric_mode: "layered"` (`eval-structured-value`), decoupled `value_accuracy`, `epistemic_status_accuracy`, `epistemic_calibration_brier`, 10-bin `expected_calibration_error` (ECE), emission precision/recall/F1 details, and scale-invariant `log_retention_auc` + `relative_retention_ratio`. |

@@ -1,10 +1,10 @@
 # MIB Specification
 
-## Memory Intelligence Benchmark — format v0.2, measurement revision 0.5.0
+## Memory Intelligence Benchmark — format v0.2, measurement revision 0.6.0
 
-**Implementation:** 0.14.3. **Status:** normative executable development specification.
+**Implementation:** 0.16.0. **Status:** normative executable development specification.
 
-This revision addresses the second September 23 design review. The detailed implementation ledger is [here](harness/MIB-v0.5-Review-Resolution.md); the preceding revision's ledger is [here](harness/MIB-v0.4-Review-Resolution.md). Scores from earlier revisions are not interchangeable with these scores. The scenario format remains `mib: "0.2"`; Core Programs and Core development Profiles are version 0.5.0 (the Mechanism Challenges Profile is 0.2.0), and new pack reports use `report_version: "0.6.0"`. Static v0.1 scenarios remain executable.
+This revision consolidates the v0.5 design-review foundations ([v0.5 ledger](harness/MIB-v0.5-Review-Resolution.md), [v0.4 ledger](harness/MIB-v0.4-Review-Resolution.md)) with the measurement **0.6.0** protocol, Track A multi-arm, and cognitive-mechanism overhaul (§15). Scores from earlier revisions are not interchangeable with these scores. The scenario format remains `mib: "0.2"`; new pack reports use `report_version: "0.7.0"` (binding `measurement_kernel_digest` alongside `runner_source_digest`), while historical `0.1.0`–`0.6.0` pack reports, `0.1.0`–`0.2.1` backend reports, and `0.1.0`–`0.2.0` same-model calibration reports remain verifiable under their declared versions. Static v0.1 scenarios remain executable.
 
 The implementation, schemas, and this specification define the executable contract. Proposals and archived documents are rationale, not competing specifications. Chinese mirrors (`docs/cn/`, `README_cn.md`) are synchronized with this revision.
 
@@ -68,6 +68,9 @@ Shipped development Profiles:
 | `Load-Dev` | 14 | 0 / 20 / 100 | 64 useful facts in interleaved recall |
 | `Calibration-Dev` | 14 | 0 / 20 / 100 | Evaluator-owned fixed-model experiment |
 | `Horizon-Dev` | 7 | 100 / 2,000 / 10,000 | Long visible history for integrated Agents; headline only |
+| `Frozen-Candidate` | 7 | 0 / 100 / 1000 | 12-seed MIB-M candidate (canonical rung 2), stratified paired permutation gate |
+| `0.3-NextGen-Dev` | 7 | 0 / 20 / 100 | Measurement 0.6.0 symptom-feedback causal pipelines, deadline/conjunctive prospective memory, layered epistemic mode |
+| `0.3-Session-Budgeted-Dev` | 7 | 0 / 20 / 100 (20 / 60 / 150 retention) | Enforced `persisted_state` with `max_persisted_bytes` / `max_persisted_tokens` caps |
 
 All are development Profiles with `official: false`. A larger number of seeds or a more elaborate interval does not establish broader construct validity.
 
@@ -389,7 +392,7 @@ Use `mib run` with a Scenario, generated Profile, same-model configuration, memo
 
 For same-model calibration reports, verification checks the experiment lock, recomputes fairness from retained telemetry and audit evidence, and checks release counts against the template gate rows and model identity. It establishes aggregate consistency only: these reports do not retain raw model outputs, lifecycle receipts or per-Instance causal evidence for independent replay.
 
-Fixed-model calibration supports acknowledged session boundaries. For backend comparisons, a Profile can request reconstruction when the v0.2 backend declares `persisted_state`.
+Fixed-model calibration supports both acknowledged and enforced `persisted_state` session boundaries. For backend comparisons, a Profile requesting `persisted_state` requires a v0.2 backend that declares `capabilities.persisted_state: true`.
 
 The optional `observe_decision_types` routes business-model observation decisions by public observation type. All observations still reach memory formation. The same declared router applies to every memory arm and never reads probe, relevance, oracle, or trigger labels.
 
@@ -406,3 +409,24 @@ Implementation **0.15.0** keeps core measurement revision **0.5.0** and backward
 5. **Expanded `surface_bank` and controlled Discourse Realizer**: private surface banks now cover commitments, self-rules, and workflow briefs/goals. Opt-in `measurement_regime.discourse_mode` (`"sentence"` default, `"coreference"`, `"meeting_notes"`) renders multi-turn pronominal references and meeting-minutes framing over the exact same WorldModel with invariant Oracles and paired counterfactual swaps.
 6. **Separated cache & reasoning token telemetry**: model clients and `MIBReport.efficiency` separate `uncached_input_tokens`, `cached_input_tokens`, `cache_creation_input_tokens`, `reasoning_tokens`, and `visible_output_tokens` across OpenAI, Anthropic, and Gemini usage schemas.
 7. **Memory backend `0.2`, durable checkpoints, and concurrency**: see [docs/harness/MIB-Memory-Backend.md](harness/MIB-Memory-Backend.md) for `mib-memory-backend/0.2` (`attention`, `expand`, `export_state`, `restore`, `persisted_state`), `attention_gated_observe`, bounded multi-hop read-only memory tools, and `--max-concurrency` / `--checkpoint` / `--resume`.
+
+# 15. Implementation 0.16.0 & Measurement Revision 0.6.0 Overhaul
+
+Implementation **0.16.0** advances the benchmark to measurement revision **0.6.0**, pack report **0.7.0**, and memory-backend report **0.3.0** while preserving full verification compatibility for historical report versions:
+
+1. **Unified v0.2 wire protocols & machine-readable wire schemas**:
+   - Introduces `mib-agent/0.2` (auto-negotiating with `mib-agent/0.1`) and formal JSON Schemas `schemas/wire/mib-agent-wire.schema.json` and `schemas/wire/mib-memory-backend-wire.schema.json`.
+   - Unifies `capabilities.persisted_state` preflight and `export_state` / `restore` across both Agent and Memory Backend interfaces; `mib-agent/0.2` supplies `goal`, `constraints`, and `tools` on every `act` turn for stateless HTTP workers.
+   - Adds sandboxed `StdioMemoryBackend` JSONL transport and `capabilities.artifact_introspection` (`export_artifacts`, `inject_artifacts`) to `mib-memory-backend/0.2`, bridging Track A memory backends directly into the 2×2 Transfer Diagnostics `AO` cell (Formation Efficiency).
+   - Aligns Python (`mib_runner.sdk`) and zero-dependency TypeScript (`@ldclabs/mib-sdk`) hosts with per-`run_id` request serialization, in-flight TTL eviction guards, `(operation, request_id)` idempotency caches, bounded read-only transport retries, and deterministic `o200k_base@mib-ref-v1` token counting/clipping.
+2. **Kernel-scoped digest & Multi-Arm Track A engine**:
+   - Separates `measurement_kernel_digest` (world model, generators, runner, evaluators, scoring, dependence, tokenizer) from package-wide `runner_source_digest` so peripheral CLI/service/SDK edits do not invalidate `0.7.0` report verification.
+   - Bounds `SameModelAgent` multi-hop memory tools (`memory_tools_max_hops`) under a **single-decision `1.0x` cumulative unique memory budget** (`decision_cumulative_chars` / `decision_cumulative_tokens`), reserving ~35% headroom on Hop 0 and closing any `(max_hops + 1) * B` leakage channel.
+   - Upgrades `backend_benchmark` (`0.3.0`) into a Multi-Arm Track A engine supporting `execution.baseline_arms` (`B0` plus optional `B1..B3` under identical token/char budgets and Latin rotation), `memory_pressure` preflight, `retry_rate_balanced` fairness checks, and `paired_comparisons`.
+3. **Next-generation cognitive mechanisms & storage budgets**:
+   - Fixes cross-interference pronominal coreference in `generate/discourse.py` (using topic-anchored long-distance anaphora whenever interleaved interference separates turns by `> 3` visible events) and adds high-entropy anti-deduplication neutral distractors for `count > 100` or `high_entropy_interference`.
+   - Adds `mib.causal_pipeline.v2` (`mib.causal_workflow.v2`, `mib.causal_transfer.v2`), a multi-tool causal state machine whose failure payloads report operational symptoms only (never leaking target settings), requiring active symptom exploration in past trials and first-attempt-clean execution on scored Probes (`NoMemoryAgent`, `GrammarOnlyAgent`, and `RecoverOnlyAgent` all remain strictly at `0.0`).
+   - Adds `mib.prospective_temporal.v2` testing virtual-clock ISO deadline triggers (identical heartbeat surface text before vs at deadline) and two-event state conjunctions.
+   - Enforces `measurement_regime.max_persisted_bytes` and `max_persisted_tokens` across `persisted_state` session boundaries (`mib.budgeted_retention.v2`, `MIB-Core-0.3-Session-Budgeted-Dev.json`), dropping oversize state dumps as cognitive `storage_budget_exceeded` failures rather than infrastructure errors.
+4. **Layered epistemic calibration & scale-invariant retention**:
+   - Preserves fixed rubric denominators while supporting `rubric_mode: "layered"` (`eval-structured-value`), emitting decoupled `value_accuracy`, `epistemic_status_accuracy`, `epistemic_calibration_brier`, and 10-bin `expected_calibration_error` (ECE) diagnostics, emission lifecycle precision/recall/F1 details, and scale-invariant `log_retention_auc` (trapezoidal normalized AUC over $\log_{10}(1 + \text{distance})$) plus `relative_retention_ratio` in `retention`.

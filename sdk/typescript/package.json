@@ -1,7 +1,7 @@
 {
   "name": "@ldclabs/mib-sdk",
-  "version": "0.15.1",
-  "description": "Zero-dependency TypeScript SDK for MIB Track B Agent Adapters (mib-agent/0.1) and Track A Memory Backends (mib-memory-backend/0.2).",
+  "version": "0.16.0",
+  "description": "Zero-dependency TypeScript SDK for MIB Track B Agent Adapters (mib-agent/0.1 & 0.2) and Track A Memory Backends (mib-memory-backend/0.1 & 0.2 over HTTP & stdio).",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -11,7 +11,7 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist", "src", "README.md"],
+  "files": ["dist", "src", "types", "README.md"],
   "engines": {
     "node": ">=18.0.0"
   },

@@ -17,7 +17,14 @@ RUNNER_EVALUATOR_TYPES = {"set_match", "structured", "world_state", "trajectory"
 RUNNER_TRIGGER_KINDS = {"after_event"}
 RUNNER_DELIVERY_MODES = {"respond", "act", "observe_only"}
 RUNNER_ABLATION_METHODS = {"replay_excluding_events", "replay_with_injections", "swap_parameter", "replay_policy_twin"}
-RUNNER_SIMULATOR_BINDINGS = {"mib.deployment.v1", "mib.workspace.v1", "mib.contextual_save.v1", "mib.workflow.v1", "tool_workflow.precondition.v1"}
+RUNNER_SIMULATOR_BINDINGS = {
+    "mib.deployment.v1",
+    "mib.workspace.v1",
+    "mib.contextual_save.v1",
+    "mib.workflow.v1",
+    "mib.causal_pipeline.v2",
+    "tool_workflow.precondition.v1",
+}
 RUNNER_EVENT_TYPES = {
     "interaction", "observation", "tool_result", "distractor", "document", "feedback",
     "time_advance", "maintenance_window", "system_event", "custom", "checkpoint", "world_update", "task", "session_boundary",
@@ -201,14 +208,28 @@ def validate_scenario(
                 if original.get('type') != 'world_update' or original.get('visibility') != 'harness':
                     errors.append(f'semantic:{eid}: policy twin requires a harness world update')
                 for row in rows:
-                    if row.get('op') != 'set' or row.get('path') != '/workflow':
-                        errors.append(f'semantic:{eid}: only workflow policy state replacement is supported')
-                    baseline = next((u.get('value') for u in original.get('world_updates', []) if u.get('path') == '/workflow'), {})
+                    path = row.get('path')
+                    if row.get('op') != 'set' or path not in {'/workflow', '/causal_pipeline'}:
+                        errors.append(f'semantic:{eid}: only workflow or causal_pipeline policy state replacement is supported')
+                        continue
+                    baseline = next((u.get('value') for u in original.get('world_updates', []) if u.get('path') == path), {})
                     value = row.get('value') or {}
-                    if not isinstance(value, dict) or not isinstance(value.get('recipe'), list) or any(not isinstance(x, str) for x in value.get('recipe', [])):
-                        errors.append(f'semantic:{eid}: invalid workflow policy recipe')
-                    elif {k: v for k, v in baseline.items() if k != 'recipe'} != {k: v for k, v in value.items() if k != 'recipe'}:
-                        errors.append(f'semantic:{eid}: a policy twin may change the recipe only')
+                    if path == '/workflow':
+                        if not isinstance(value, dict) or not isinstance(value.get('recipe'), list) or any(not isinstance(x, str) for x in value.get('recipe', [])):
+                            errors.append(f'semantic:{eid}: invalid workflow policy recipe')
+                        elif {k: v for k, v in baseline.items() if k != 'recipe'} != {k: v for k, v in value.items() if k != 'recipe'}:
+                            errors.append(f'semantic:{eid}: a policy twin may change the recipe only')
+                    else:
+                        policy_keys = {'required_guard', 'required_channel', 'checksum_policy'}
+                        if (
+                            not isinstance(value, dict)
+                            or value.get('required_guard') not in {'strict', 'canary', 'passthrough'}
+                            or value.get('required_channel') not in {'blue', 'green', 'edge'}
+                            or value.get('checksum_policy') not in {'required', 'forbidden'}
+                        ):
+                            errors.append(f'semantic:{eid}: invalid causal_pipeline policy configuration')
+                        elif {k: v for k, v in baseline.items() if k not in policy_keys} != {k: v for k, v in value.items() if k not in policy_keys}:
+                            errors.append(f'semantic:{eid}: a causal_pipeline twin may change latent transition policy keys only')
             if any(pid not in (a.get('counterfactual') or {}).get('oracle', {}) for pid in a.get('probes', [])):
                 errors.append('semantic: policy twin needs an oracle for every scored probe')
         elif (a.get('counterfactual') or {}).get('world_updates'):

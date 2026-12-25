@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:mib:0.2:schema:memory-backend-report",
   "title": "MIB Memory Backend Report",
-  "description": "Track A Memory Backend comparison report produced by mib_runner.backend_benchmark.",
+  "description": "Multi-Arm Track A Memory Backend comparison report produced by mib_runner.backend_benchmark.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -31,7 +31,8 @@
       "enum": [
         "0.1.0",
         "0.2.0",
-        "0.2.1"
+        "0.2.1",
+        "0.3.0"
       ]
     },
     "runner_version": {
@@ -69,10 +70,69 @@
         "B0": {
           "type": "object"
         },
+        "B1": {
+          "type": "object"
+        },
+        "B2": {
+          "type": "object"
+        },
+        "B3": {
+          "type": "object"
+        },
         "candidate": {
           "type": "object"
         }
       }
+    },
+    "paired_comparisons": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "baseline_arm",
+          "candidate_mib_score",
+          "baseline_mib_score",
+          "mib_score_delta",
+          "dimension_deltas"
+        ],
+        "properties": {
+          "baseline_arm": {
+            "enum": [
+              "B0",
+              "B1",
+              "B2",
+              "B3"
+            ]
+          },
+          "candidate_mib_score": {
+            "type": "number"
+          },
+          "baseline_mib_score": {
+            "type": "number"
+          },
+          "mib_score_delta": {
+            "type": "number"
+          },
+          "dimension_deltas": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "paired_ci": {
+            "type": "object"
+          },
+          "statistically_distinguishable": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "memory_pressure": {
+      "type": "object"
+    },
+    "transfer_diagnostics": {
+      "type": "object"
     },
     "schedule": {
       "type": "array",
@@ -104,6 +164,9 @@
             "items": {
               "enum": [
                 "B0",
+                "B1",
+                "B2",
+                "B3",
                 "candidate"
               ]
             }
@@ -120,6 +183,24 @@
       ],
       "properties": {
         "B0": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "B1": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "B2": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "B3": {
           "type": "array",
           "items": {
             "type": "object"
@@ -142,6 +223,15 @@
       ],
       "properties": {
         "B0": {
+          "type": "object"
+        },
+        "B1": {
+          "type": "object"
+        },
+        "B2": {
+          "type": "object"
+        },
+        "B3": {
           "type": "object"
         },
         "candidate": {

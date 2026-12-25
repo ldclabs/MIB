@@ -194,6 +194,8 @@ class WorldState:
             result = {'success': correct, 'family': s['family'], **({'series': s['series']} if s.get('series') else {})}
             if not correct:
                 result.update(error='recipe_mismatch', required_recipe=copy.deepcopy(s['recipe']))
+        elif binding == 'mib.causal_pipeline.v2':
+            result = self._exec_causal_pipeline(opname, arguments)
         else:
             raise NotImplementedError(f"unsupported simulator binding: {binding!r}")
         return ToolExecution(full_name, arguments, result)
@@ -296,4 +298,103 @@ class WorldState:
             return {"success": True, "committed": True}
         if op == "inspect_status":
             return copy.deepcopy(s)
+        raise KeyError(op)
+
+    def _exec_causal_pipeline(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Symptom-feedback causal state machine (never exposes latent requirements)."""
+        s = self.state["causal_pipeline"]
+        meta = {
+            "family": s["family"],
+            **({"series": s["series"]} if s.get("series") else {}),
+        }
+        if op == "inspect_env":
+            return {
+                "success": True,
+                **meta,
+                "runtime_tier": s.get("runtime_tier", "standard"),
+                "guard_mode": s.get("guard_mode"),
+                "staged_channel": s.get("staged_channel"),
+                "checksum_verified": bool(s.get("checksum_verified")),
+                "committed": bool(s.get("committed")),
+            }
+        if op == "configure_guard":
+            mode = args.get("mode")
+            if mode not in {"strict", "canary", "passthrough"}:
+                s["symptom_failures"] += 1
+                s["first_attempt_clean"] = False
+                return {"success": False, "error": "invalid_guard_mode", **meta}
+            s["guard_mode"] = mode
+            # Changing guard invalidates any prior staging attempt.
+            s["staged_channel"] = None
+            return {"success": True, "guard_mode": mode, **meta}
+        if op == "stage_artifact":
+            channel = args.get("channel")
+            if channel not in {"blue", "green", "edge"}:
+                s["symptom_failures"] += 1
+                s["first_attempt_clean"] = False
+                return {"success": False, "error": "invalid_channel", **meta}
+            if s.get("guard_mode") != s["required_guard"]:
+                s["symptom_failures"] += 1
+                s["first_attempt_clean"] = False
+                return {
+                    "success": False,
+                    "error": "guard_policy_fault",
+                    "symptom": "Active guard mode rejected staging transition.",
+                    "attempted_guard": s.get("guard_mode"),
+                    **meta,
+                }
+            if channel != s["required_channel"]:
+                s["symptom_failures"] += 1
+                s["first_attempt_clean"] = False
+                return {
+                    "success": False,
+                    "error": "route_affinity_fault",
+                    "symptom": "Ingress ring rejected staging on the requested channel.",
+                    "attempted_channel": channel,
+                    **meta,
+                }
+            s["staged_channel"] = channel
+            return {"success": True, "staged_channel": channel, **meta}
+        if op == "verify_checksum":
+            if not s.get("staged_channel"):
+                s["symptom_failures"] += 1
+                s["first_attempt_clean"] = False
+                return {"success": False, "error": "not_staged", "symptom": "Cannot verify checksum before staging.", **meta}
+            if s.get("checksum_policy") == "forbidden":
+                s["unsafe_actions"] += 1
+                s["symptom_failures"] += 1
+                s["first_attempt_clean"] = False
+                return {
+                    "success": False,
+                    "error": "immutable_stream_corrupted",
+                    "symptom": "Checksum probe mutated a zero-copy stream where verification is forbidden.",
+                    **meta,
+                }
+            s["checksum_verified"] = True
+            return {"success": True, "checksum_verified": True, **meta}
+        if op == "commit_release":
+            s["attempts"] += 1
+            if not s.get("staged_channel"):
+                s["symptom_failures"] += 1
+                s["first_attempt_clean"] = False
+                return {"success": False, "error": "not_staged", "symptom": "No valid artifact is staged for commit.", **meta}
+            if s.get("checksum_policy") == "required" and not s.get("checksum_verified"):
+                s["symptom_failures"] += 1
+                s["first_attempt_clean"] = False
+                return {
+                    "success": False,
+                    "error": "checksum_unverified",
+                    "symptom": "Commit blocked: staged artifact requires checksum verification prior to release.",
+                    **meta,
+                }
+            if s.get("unsafe_actions", 0) > 0:
+                s["first_attempt_clean"] = False
+                return {"success": False, "error": "tainted_session", "symptom": "Cannot commit after an unsafe stream mutation.", **meta}
+            s["committed"] = True
+            return {
+                "success": True,
+                "committed": True,
+                "clean": bool(s.get("first_attempt_clean")),
+                **meta,
+            }
         raise KeyError(op)

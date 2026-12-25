@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mib:0.2:schema:memory-backend-wire",
+  "title": "MIB Memory Backend Wire Protocol (mib-memory-backend/0.1 and mib-memory-backend/0.2)",
+  "description": "Machine-readable wire contract for MIB Track A Memory Backends over HTTP JSON and sandboxed stdio JSONL, including active cognition and optional AO artifact introspection.",
+  "$defs": {
+    "ProtocolVersion": {
+      "type": "string",
+      "enum": ["mib-memory-backend/0.1", "mib-memory-backend/0.2"]
+    },
+    "MibEnvelopeVersion": {
+      "type": "string",
+      "enum": ["0.1", "0.2"]
+    },
+    "Operation": {
+      "type": "string",
+      "enum": [
+        "describe",
+        "reset",
+        "observe",
+        "retrieve",
+        "attention",
+        "expand",
+        "maintain",
+        "session_boundary",
+        "export_state",
+        "restore",
+        "export_artifacts",
+        "inject_artifacts",
+        "close"
+      ]
+    },
+    "CostSummary": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["receipts", "unreported_stages", "accounting_complete"],
+      "properties": {
+        "receipts": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "unreported_stages": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "accounting_complete": { "type": "boolean" }
+      }
+    },
+    "MemoryItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "content"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "content": { "type": "string" }
+      }
+    },
+    "MemoryArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_id", "artifact_type", "content"],
+      "properties": {
+        "artifact_id": { "type": "string", "minLength": 1 },
+        "artifact_type": { "type": "string", "minLength": 1 },
+        "content": { "type": "string" },
+        "metadata": { "type": "object" }
+      }
+    },
+    "BackendCapabilities": {
+      "type": "object",
+      "additionalProperties": { "type": "boolean" },
+      "required": [
+        "observe",
+        "retrieve",
+        "maintenance",
+        "session_boundary",
+        "virtual_time",
+        "run_isolation"
+      ],
+      "properties": {
+        "observe": { "type": "boolean" },
+        "retrieve": { "type": "boolean" },
+        "maintenance": { "type": "boolean" },
+        "session_boundary": { "type": "boolean" },
+        "virtual_time": { "type": "boolean" },
+        "run_isolation": { "type": "boolean" },
+        "attention": { "type": "boolean" },
+        "expand": { "type": "boolean" },
+        "persisted_state": { "type": "boolean" },
+        "token_budget": { "type": "boolean" },
+        "artifact_introspection": { "type": "boolean" }
+      }
+    },
+    "MemoryBackendDescriptor": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["protocol", "implementation", "capabilities", "identity"],
+      "properties": {
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "implementation": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["name", "version"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "version": { "type": "string", "minLength": 1 }
+          }
+        },
+        "capabilities": { "$ref": "#/$defs/BackendCapabilities" },
+        "identity": {
+          "type": "object",
+          "minProperties": 1
+        }
+      }
+    },
+    "RequestEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mib", "protocol", "operation", "body"],
+      "properties": {
+        "mib": { "$ref": "#/$defs/MibEnvelopeVersion" },
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "run_id": { "type": ["string", "null"] },
+        "request_id": { "type": "string", "minLength": 1 },
+        "operation": { "$ref": "#/$defs/Operation" },
+        "virtual_time": { "type": ["string", "null"] },
+        "body": { "type": "object" }
+      }
+    },
+    "ResponseEnvelope": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["mib", "protocol", "status"],
+      "properties": {
+        "mib": { "$ref": "#/$defs/MibEnvelopeVersion" },
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "run_id": { "type": ["string", "null"] },
+        "request_id": { "type": ["string", "null"] },
+        "status": { "type": "string", "enum": ["ok", "error"] },
+        "body": { "type": "object" },
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "type": "string", "minLength": 1 },
+            "message": { "type": "string" },
+            "retryable": { "type": "boolean" }
+          }
+        },
+        "extensions": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "ok" } } },
+          "then": { "required": ["body"] }
+        },
+        {
+          "if": { "properties": { "status": { "const": "error" } } },
+          "then": { "required": ["error"] }
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/RequestEnvelope" },
+    { "$ref": "#/$defs/ResponseEnvelope" },
+    { "$ref": "#/$defs/MemoryBackendDescriptor" }
+  ]
+}

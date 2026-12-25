@@ -55,8 +55,12 @@ def _person(b: ScenarioBuilder, exclude: set[str] = frozenset()) -> tuple[str, s
 
 
 class Program:
+    # Unchanged v1 scenario programs preserve their 0.5.0 deterministic stream
+    # identity across measurement/report upgrades; v2 programs in nextgen.py
+    # stamp MEASUREMENT_REVISION explicitly (AGENTS.md: distinguish scenario,
+    # measurement, report, protocol, and Profile versions).
     ID = ""
-    VERSION = MEASUREMENT_REVISION
+    VERSION = "0.5.0"
     SUITE = ""
     TITLE = ""
     DIMENSIONS: list[str] = []

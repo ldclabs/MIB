@@ -44,7 +44,7 @@ from .scoring import (  # noqa: F401  (re-exported: callers and tests import the
     weighted_probe_score,
 )
 from .generate import generate_pack
-from .util import utc_now, runner_source_digest
+from .util import utc_now, measurement_kernel_digest, runner_source_digest
 # Transfer Intelligence is an experimental, supplemental result family. Its
 # modules are imported only where a static pack requests them, so the core
 # measurement path never depends on experimental code at import time.
@@ -99,11 +99,16 @@ def select_profile_templates(templates: list[dict[str, Any]], profile: dict[str,
     return list(templates)
 
 
-def agent_supports_template(descriptor: dict[str, Any], template: dict[str, Any]) -> bool:
+def agent_supports_template(
+    descriptor: dict[str, Any],
+    template: dict[str, Any],
+    *,
+    session_isolation: str = "acknowledged",
+) -> bool:
     """Capabilities needed by the Scenario must be explicitly supported."""
     from .adapter_contract import check_descriptor, required_capabilities, AdapterLifecycleError
     try:
-        check_descriptor(descriptor, required_capabilities(template))
+        check_descriptor(descriptor, required_capabilities(template, session_isolation=session_isolation))
         return True
     except AdapterLifecycleError:
         return False
@@ -571,6 +576,7 @@ def build_pack_report(
         "memory_dependence": dependence,
         "evaluation_policy": {
             "version": "1.0.0",
+            "measurement_kernel_digest": measurement_kernel_digest(),
             "runner_source_digest": runner_source_digest(),
             "profile": {k: copy.deepcopy(v) for k, v in profile.items() if k in {
                 'id', 'version', 'track', 'scale', 'official', 'required_coverage', 'required_templates', 'dimensions',
@@ -641,6 +647,10 @@ def execute_plan(
     """Unified execution engine shared by static, materialized, and generated packs."""
     include_interventions, skip_kinds = intervention_schedule(profile, descriptor)
     isolation = session_isolation_policy(profile)
+    regime = profile.get("measurement_regime") or {}
+    max_persisted_bytes = regime.get("max_persisted_bytes")
+    max_persisted_tokens = regime.get("max_persisted_tokens")
+    budget_tokenizer = str(regime.get("budget_tokenizer", "o200k_base"))
 
     units = [
         (instance, rep, agent_seed_fn(instance, rep))
@@ -654,6 +664,7 @@ def execute_plan(
     if checkpoint_prefix is not None:
         lock_payload = {
             "profile_digest": contract_digest(profile),
+            "measurement_kernel_digest": measurement_kernel_digest(),
             "runner_source_digest": runner_source_digest(),
             "instance_digests": [contract_digest(inst) for inst in instances],
             "units_digest": contract_digest([(instance_key(inst), rep, seed) for inst, rep, seed in units]),
@@ -679,6 +690,9 @@ def execute_plan(
             agent_seed=agent_seed,
             skip_ablation_kinds=skip_kinds,
             session_isolation=isolation,
+            max_persisted_bytes=max_persisted_bytes,
+            max_persisted_tokens=max_persisted_tokens,
+            budget_tokenizer=budget_tokenizer,
         )
         _, _, notes = validate_causal_pairs(runs)
         unit_warnings = pair_warnings(runs[0]["scenario_instance_id"], notes)
@@ -774,7 +788,8 @@ def run_benchmark_pack(
         raise ValueError("at least one repetition is required")
     templates = select_profile_templates(templates, profile)
     descriptor = describe_agent_factory(agent_factory)
-    unsupported = [t["id"] for t in templates if not agent_supports_template(descriptor, t)]
+    isolation = session_isolation_policy(profile)
+    unsupported = [t["id"] for t in templates if not agent_supports_template(descriptor, t, session_isolation=isolation)]
     all_instances = materialize_static_templates(
         templates=templates,
         schema=schema,
@@ -858,7 +873,8 @@ def run_materialized_pack(
         from .episode import validate_instance_keys
         validate_instance_keys(instances)
     descriptor = describe_agent_factory(agent_factory)
-    unsupported = [t["id"] for t in templates if not agent_supports_template(descriptor, t)]
+    isolation = session_isolation_policy(profile)
+    unsupported = [t["id"] for t in templates if not agent_supports_template(descriptor, t, session_isolation=isolation)]
     executed: list[dict[str, Any]] = []
     for instance in instances:
         vr = validate_scenario(instance, schema)
@@ -963,10 +979,11 @@ def run_generated_pack(
     seeds = list(seeds if seeds is not None else profile.get("instance_seeds", [101, 202]))
     descriptors, instances = materialize_episode_plan(profile, seeds)
     descriptor = describe_agent_factory(agent_factory)
+    isolation = session_isolation_policy(profile)
     # Program descriptors carry no Probes. Materialized Probes can require
     # additional capabilities such as spontaneous emissions.
     unsupported = sorted({s["instantiation"]["template_id"] for s in instances
-                          if not agent_supports_template(descriptor, s)})
+                          if not agent_supports_template(descriptor, s, session_isolation=isolation)})
     executed: list[dict[str, Any]] = []
     for instance in instances:
         if schema is not None:

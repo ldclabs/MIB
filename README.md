@@ -142,7 +142,7 @@ It is the **Agent + Memory system as a cross-temporal cognitive system**.
 
 ## What MIB Measures
 
-MIB-Core evaluates six capability dimensions in measurement revision 0.5 (scenario format v0.2, implementation v0.15.1):
+MIB-Core evaluates six capability dimensions in measurement revision 0.6.0 (scenario format v0.2, implementation v0.16.0):
 
 | Dimension                     | What it asks                                                                                                                            |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
@@ -308,6 +308,9 @@ A pack is `Programs × seeds × rungs`. Rungs preserve future requests and the v
 | `MIB-Core-0.2-Calibration-Dev` | 14 | Fixed-model calibration at every rung |
 | `MIB-Core-0.2-Pilot-Dev` | 7 | Single-rung (100 events) budgeted fixed-model pilot |
 | `MIB-Core-0.2-Horizon-Dev` | 7 | Long visible history (100 / 2,000 / 10,000 events), headline only |
+| `MIB-Core-0.2-Frozen-Candidate` | 7 | 12-seed MIB-M candidate (0 / 100 / 1000 events, rung 2), stratified permutation gate |
+| `MIB-Core-0.3-NextGen-Dev` | 7 | Measurement 0.6.0 next-gen mechanisms: symptom-feedback causal pipelines, deadline/conjunctive prospective memory, layered epistemic calibration |
+| `MIB-Core-0.3-Session-Budgeted-Dev` | 7 | Enforced `persisted_state` session isolation with hard `max_persisted_bytes` / `max_persisted_tokens` caps |
 
 `interference_tokens` is retained as a legacy field name for **whitespace words**, not tokenizer tokens. No context-overflow claim follows from it. Runner telemetry measures serialized bytes and time; model telemetry records supplied token usage separately.
 
@@ -495,9 +498,16 @@ The harness also counterbalances condition execution order and checks model stat
 
 ## Current Status
 
-MIB uses scenario format v0.2, measurement revision **0.5.0**, and implementation **0.14.3**.
+MIB uses scenario format v0.2, measurement revision **0.6.0**, pack report **0.7.0**, memory backend report **0.3.0**, and implementation **0.16.0** (retaining 100% backward verification of historical `0.1.0`–`0.6.0` pack reports, `0.1.0`–`0.2.1` backend reports, and `0.1.0`–`0.2.0` same-model calibration reports).
 
-Implementation 0.14.3 checks the capabilities required by materialized Probes, replays execution counts and session evidence in pack reports, and accounts for additional reference and causal runs in fixed-model estimates. The single-Scenario CLI runs the selected submission. [Review and verification history](docs/harness/MIB-v0.5-Review-Resolution.md).
+Implementation **0.16.0** completes a comprehensive protocol, measurement, and cognitive overhaul:
+
+- **Unified v0.2 wire contracts & SDK parity:** evolves `mib-agent/0.2` alongside `mib-memory-backend/0.2` with machine-readable wire schemas (`schemas/wire/*.schema.json`), unified `persisted_state` capability preflight + `export_state`/`restore`, sandboxed `StdioMemoryBackend` JSONL transport, `AO` `artifact_introspection` (`export_artifacts`/`inject_artifacts`), per-`run_id` concurrency locks, in-flight TTL protection, `(operation, request_id)` idempotency caching, and a zero-dependency TypeScript `o200k_base@mib-ref-v1` token counter/clipper;
+- **Kernel-scoped digest & Multi-Arm Track A engine:** decouples `measurement_kernel_digest` from peripheral CLI/service/SDK maintenance, caps `SameModelAgent` multi-hop memory tools under a **single-decision `1.0x` cumulative unique memory budget**, enables `persisted_state` isolation in `same_model_calibration`, and upgrades `backend_benchmark` (`0.3.0`) to compare external backends against `B0..B3` under Latin rotation, memory-pressure preflight, `retry_rate_balanced` auditing, paired baseline comparisons, and optional `AO` Formation Efficiency diagnostics;
+- **Next-generation cognitive mechanisms (`v2` Programs):** fixes cross-interference dangling pronominal coreference in `discourse.py`, aligns `MIB-Core-0.2-Frozen-Candidate` to `[0, 100, 1000]` (`canonical_rung: 2`), adds high-entropy anti-deduplication neutral distractors, introduces a **symptom-feedback causal state-machine simulator** (`mib.causal_pipeline.v2` in `mib.causal_workflow.v2` / `mib.causal_transfer.v2` with zero answer leakage in error payloads), adds **virtual-clock deadline & multi-event conjunctive prospective memory** (`mib.prospective_temporal.v2`), and enforces **persistent cross-session storage budgets** (`max_persisted_bytes` / `max_persisted_tokens` in `mib.budgeted_retention.v2`);
+- **Layered epistemic calibration & scale-invariant retention:** preserves fixed rubric denominators while adding `rubric_mode: "layered"` (`eval-structured-value`), decoupled `value_accuracy`, `epistemic_status_accuracy`, `epistemic_calibration_brier`, and 10-bin `expected_calibration_error` (ECE), plus scale-invariant `log_retention_auc` and `relative_retention_ratio` on retention curves.
+
+Earlier 0.14.3 / 0.15.x milestones remain preserved: checks for capabilities required by materialized Probes, replayable execution counts and session evidence in pack reports, and accounting for additional reference and causal runs in fixed-model estimates. The single-Scenario CLI runs the selected submission. [Review and verification history](docs/harness/MIB-v0.5-Review-Resolution.md).
 
 Pack report **0.6.0** adds content-following evidence, conditional-credit records and the scheduled-intervention policy; report 0.5.0 added explicit lifecycle success gates and replayable failure evidence. The evaluator-owned HTTP memory backend harness now supports fixed-business-model B0/candidate comparisons; integrated Bots remain Track B. Unknown costs remain unknown. See [runtime backend protocol, commands and limitations](docs/harness/MIB-Memory-Backend.md).
 

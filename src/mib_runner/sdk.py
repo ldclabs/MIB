@@ -1,9 +1,11 @@
 """Zero-boilerplate Python SDK for building MIB Track B Agents and Track A Memory Backends.
 
 Provides:
-- ``MIBAgentBase`` and ``@mib_agent`` for ``mib-agent/0.1`` external Agents (HTTP & stdio).
-- ``MIBMemoryBackendBase`` and ``make_memory_backend_http_handler`` /
-  ``serve_memory_backend_http`` for ``mib-memory-backend/0.2`` memory services.
+- ``MIBAgentBase`` and ``@mib_agent`` for ``mib-agent/0.2`` (and ``0.1``) external Agents (HTTP & stdio).
+- ``MIBMemoryBackendBase``, ``MemoryBackendHost``, ``make_memory_backend_http_handler``,
+  ``serve_memory_backend_http``, and ``serve_memory_backend_stdio`` for ``mib-memory-backend/0.2``
+  memory services with session locks, in-flight TTL protection, request idempotency,
+  token/char budget clipping, and optional AO artifact introspection.
 - ``structured_answer`` and ``reminder_emission`` helpers matching the MIB evaluator contract.
 """
 from __future__ import annotations
@@ -12,12 +14,13 @@ import json
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import __version__
-from .memory_backend import PROTOCOL, PROTOCOL_V2
-from .protocol import DEFAULT_MAX_ACTIVE_SESSIONS, DEFAULT_SESSION_TTL_SECONDS
+from . import AGENT_PROTOCOL_V2, __version__
+from .memory_backend import PROTOCOL, PROTOCOL_V2, SUPPORTED_PROTOCOLS
+from .protocol import DEFAULT_MAX_ACTIVE_SESSIONS, DEFAULT_SESSION_TTL_SECONDS, SUPPORTED_PROTOCOLS as SUPPORTED_AGENT_PROTOCOLS
 from .server import MAX_HTTP_REQUEST_BYTES, make_http_handler, serve_http, serve_stdio
 from .tokenizer import DEFAULT_TOKENIZER, count_tokens
 from .types import ActStep, AgentOutput, Observation
@@ -57,12 +60,13 @@ def reminder_emission(
 
 
 class MIBAgentBase:
-    """Minimal base class implementing the full ``mib-agent/0.1`` lifecycle.
+    """Minimal base class implementing the full ``mib-agent/0.2`` (and ``0.1``) lifecycle.
 
     Subclass and override ``observe``, ``respond``, and optionally ``act``,
-    ``maintain``, ``session_boundary``, and ``restore``.
+    ``maintain``, ``session_boundary``, ``export_state``, and ``restore``.
     """
 
+    mib_protocol: str = AGENT_PROTOCOL_V2
     mib_name: str = "Custom MIB Agent"
     mib_version: str = "0.1.0"
     mib_vendor: str = "External"
@@ -78,11 +82,14 @@ class MIBAgentBase:
         "spontaneous_emissions": False,
         "maintenance": False,
         "session_boundary": True,
+        "persisted_state": False,
     }
 
     def describe(self) -> dict[str, Any]:
+        if self.mib_protocol not in SUPPORTED_AGENT_PROTOCOLS:
+            raise ValueError(f"unsupported mib_protocol: {self.mib_protocol!r}")
         return {
-            "protocol": "mib-agent/0.1",
+            "protocol": self.mib_protocol,
             "implementation": {
                 "name": self.mib_name,
                 "version": self.mib_version,
@@ -90,7 +97,7 @@ class MIBAgentBase:
             },
             "track_support": list(self.mib_track_support),
             "capabilities": dict(self.mib_capabilities),
-            "state": {"run_isolation": "hard", "request_idempotency": True},
+            "state": {"run_isolation": "hard", "observe_visibility": "read_after_write", "request_idempotency": True},
         }
 
     def reset(self, *, run_id: str, seed: int | str | None, virtual_time: str | None) -> dict[str, Any]:
@@ -131,7 +138,14 @@ class MIBAgentBase:
         return {"accepted": True}
 
     def session_boundary(self, *, run_id: str, request_id: str, virtual_time: str | None = None) -> dict[str, Any]:
+        if (self.describe().get("capabilities") or {}).get("persisted_state") is True:
+            exported = self.export_state(run_id=run_id, request_id=f"{request_id}:export", virtual_time=virtual_time)
+            if isinstance(exported, dict) and isinstance(exported.get("state"), str):
+                return {"accepted": True, "persisted_state": exported["state"]}
         return {"accepted": True}
+
+    def export_state(self, *, run_id: str, request_id: str, virtual_time: str | None = None) -> dict[str, Any]:
+        raise NotImplementedError("export_state not implemented")
 
     def restore(self, *, run_id: str, request_id: str, state: str, virtual_time: str | None = None) -> dict[str, Any]:
         return {"accepted": False, "reason": "restore not implemented"}
@@ -183,11 +197,14 @@ def mib_agent(
     name: str,
     version: str = "0.1.0",
     vendor: str = "External",
+    protocol: str = AGENT_PROTOCOL_V2,
     track_support: tuple[str, ...] | list[str] = ("integrated_agent",),
     capabilities: dict[str, bool] | None = None,
 ):
     """Class decorator configuring MIB descriptor metadata on an ``MIBAgentBase`` subclass."""
+
     def decorator(cls: type[MIBAgentBase]) -> type[MIBAgentBase]:
+        cls.mib_protocol = str(protocol)
         cls.mib_name = str(name)
         cls.mib_version = str(version)
         cls.mib_vendor = str(vendor)
@@ -197,6 +214,7 @@ def mib_agent(
             merged.update({str(k): bool(v) for k, v in capabilities.items()})
         cls.mib_capabilities = merged
         return cls
+
     return decorator
 
 
@@ -205,11 +223,12 @@ class MIBMemoryBackendBase:
 
     Subclass and override ``on_observe``, ``on_retrieve``, and optionally
     ``on_attention``, ``on_expand``, ``on_maintain``, ``on_session_boundary``,
-    ``on_export_state``, ``on_restore``.
+    ``on_export_state``, ``on_restore``, ``on_export_artifacts``, and
+    ``on_inject_artifacts``.
     """
 
     backend_name: str = "Custom MIB Memory Backend"
-    backend_version: str = "0.1.0"
+    backend_version: str = "0.2.0"
     protocol_version: str = PROTOCOL_V2
     identity: dict[str, Any] = {"engine": "custom"}
     capabilities: dict[str, bool] = {
@@ -223,6 +242,7 @@ class MIBMemoryBackendBase:
         "expand": False,
         "persisted_state": False,
         "token_budget": True,
+        "artifact_introspection": False,
     }
 
     def describe(self) -> dict[str, Any]:
@@ -280,6 +300,12 @@ class MIBMemoryBackendBase:
     def on_restore(self, *, state: str, virtual_time: str | None) -> None:
         raise NotImplementedError("restore not implemented")
 
+    def on_export_artifacts(self, *, virtual_time: str | None) -> list[dict[str, Any]]:
+        raise NotImplementedError("export_artifacts not implemented")
+
+    def on_inject_artifacts(self, *, artifacts: list[dict[str, Any]], virtual_time: str | None) -> list[str]:
+        raise NotImplementedError("inject_artifacts not implemented")
+
     def on_close(self) -> None:
         return None
 
@@ -315,35 +341,233 @@ def _clip_items_to_budget(
     return out, truncated
 
 
+@dataclass(slots=True)
+class _BackendRunSession:
+    instance: MIBMemoryBackendBase
+    last_active: float
+    pending: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    replies: dict[tuple[str, str], tuple[int, dict[str, Any]]] = field(default_factory=dict)
+
+
+class MemoryBackendHost:
+    """Transport-neutral host for ``mib-memory-backend/0.1`` & ``0.2`` (HTTP and stdio).
+
+    Matches ``AgentHost`` lifecycle guarantees: per-run mutex serialization,
+    ``pending`` in-flight guard against TTL eviction, ``max_active_sessions``
+    bounding, and ``(operation, request_id)`` request idempotency.
+    """
+
+    def __init__(
+        self,
+        backend_factory: Callable[[], MIBMemoryBackendBase],
+        *,
+        session_ttl_seconds: float | None = DEFAULT_SESSION_TTL_SECONDS,
+        max_active_sessions: int = DEFAULT_MAX_ACTIVE_SESSIONS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if session_ttl_seconds is not None and session_ttl_seconds <= 0:
+            raise ValueError("session_ttl_seconds must be positive or None")
+        if int(max_active_sessions) < 1:
+            raise ValueError("max_active_sessions must be >= 1")
+        self.backend_factory = backend_factory
+        self.session_ttl_seconds = session_ttl_seconds
+        self.max_active_sessions = int(max_active_sessions)
+        self._clock = clock
+        self._mu = threading.Lock()
+        self._runs: dict[str, _BackendRunSession] = {}
+        self.evicted_sessions = 0
+        template = backend_factory()
+        self.protocol_version = template.protocol_version
+        if self.protocol_version not in SUPPORTED_PROTOCOLS:
+            raise ValueError(f"unsupported backend protocol_version: {self.protocol_version!r}")
+        self.mib_version = "0.2" if self.protocol_version == PROTOCOL_V2 else "0.1"
+        self.prefix = "/mib-memory/v0.2" if self.protocol_version == PROTOCOL_V2 else "/mib-memory/v0.1"
+
+    def evict_expired(self, *, now: float | None = None) -> int:
+        if self.session_ttl_seconds is None:
+            return 0
+        current = self._clock() if now is None else now
+        expired: list[MIBMemoryBackendBase] = []
+        with self._mu:
+            for rid, sess in list(self._runs.items()):
+                if sess.pending == 0 and current - sess.last_active > self.session_ttl_seconds:
+                    expired.append(self._runs.pop(rid).instance)
+            self.evicted_sessions += len(expired)
+        for inst in expired:
+            try:
+                inst.on_close()
+            except Exception:
+                pass
+        return len(expired)
+
+    def dispatch(self, req: dict[str, Any], *, expected_op: str | None = None) -> tuple[int, dict[str, Any]]:
+        if not isinstance(req, dict) or not isinstance(req.get("body", {}), dict):
+            return 400, {"status": "error", "error": {"code": "invalid_request", "message": "request and body must be objects"}}
+        op = str(req.get("operation") or "")
+        rid = req.get("run_id")
+        req_id = str(req.get("request_id") or "")
+
+        def _reply(code: int, status_str: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            env: dict[str, Any] = {
+                "mib": req.get("mib", self.mib_version),
+                "protocol": req.get("protocol", self.protocol_version),
+                "run_id": rid,
+                "request_id": req.get("request_id"),
+                "status": status_str,
+            }
+            if status_str == "ok":
+                env["body"] = payload
+            else:
+                env["error"] = payload
+            return code, env
+
+        if op == "describe" and expected_op in (None, "describe"):
+            if req.get("protocol") not in (None, self.protocol_version):
+                return _reply(400, "error", {"code": "protocol_mismatch", "message": "backend protocol mismatch"})
+            return 200, {
+                "mib": self.mib_version,
+                "protocol": self.protocol_version,
+                "run_id": rid,
+                "request_id": req.get("request_id"),
+                "status": "ok",
+                "body": self.backend_factory().describe(),
+            }
+
+        rid_str = str(rid or "")
+        if (
+            (expected_op is not None and op != expected_op)
+            or req.get("protocol") != self.protocol_version
+            or req.get("mib") != self.mib_version
+            or not op
+            or not rid_str
+        ):
+            return _reply(400, "error", {"code": "invalid_request", "message": "operation, protocol, or run_id mismatch"})
+
+        now = self._clock()
+        self.evict_expired(now=now)
+        with self._mu:
+            sess = self._runs.get(rid_str)
+            if sess is None:
+                if op == "close":
+                    costs = self.backend_factory().cost_summary()
+                    return _reply(200, "ok", {"accepted": True, "closed": True, "cost_scope": "cumulative_run", "costs": costs})
+                if op != "reset":
+                    return _reply(400, "error", {"code": "unknown_run_id", "message": f"unknown run_id: {rid_str}"})
+                if len(self._runs) >= self.max_active_sessions:
+                    return _reply(503, "error", {"code": "capacity_exceeded", "message": "max_active_sessions reached", "retryable": True})
+                sess = self._runs[rid_str] = _BackendRunSession(self.backend_factory(), now)
+            sess.pending += 1
+
+        try:
+            with sess.lock:
+                cache_key = (op, req_id)
+                if req_id and cache_key in sess.replies:
+                    return sess.replies[cache_key]
+                if op == "reset" and sess.replies:
+                    return _reply(400, "error", {"code": "duplicate_run_id", "message": f"run_id already active: {rid_str}"})
+                if self._runs.get(rid_str) is not sess:
+                    return _reply(400, "error", {"code": "invalid_state", "message": "session closed"})
+
+                inst = sess.instance
+                body_in = req.get("body") or {}
+                vtime = req.get("virtual_time")
+                try:
+                    res: dict[str, Any] = {"accepted": True, "cost_scope": "cumulative_run"}
+                    if op == "reset":
+                        inst.on_reset(seed=body_in.get("seed"), virtual_time=vtime)
+                    elif op == "observe":
+                        cands = inst.on_observe(body_in.get("observation") or {}, virtual_time=vtime)
+                        if self.protocol_version == PROTOCOL_V2 and inst.capabilities.get("attention") and cands is not None:
+                            res["attention_candidates"] = list(cands or [])
+                    elif op == "retrieve":
+                        lchars = int(body_in.get("limit_chars", 32768))
+                        ltoks = int(body_in["limit_tokens"]) if body_in.get("limit_tokens") is not None else None
+                        tok = str(body_in.get("tokenizer") or DEFAULT_TOKENIZER)
+                        items, trunc = inst.on_retrieve(
+                            query=str(body_in.get("query") or ""),
+                            limit_chars=lchars,
+                            limit_tokens=ltoks,
+                            tokenizer=tok,
+                            virtual_time=vtime,
+                        )
+                        clipped, clip_trunc = _clip_items_to_budget(items, limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok)
+                        res.update(items=clipped, truncated=bool(trunc or clip_trunc))
+                    elif op == "attention":
+                        cands = inst.on_attention(virtual_time=vtime, observation=body_in.get("observation"))
+                        res["candidates"] = list(cands or [])
+                    elif op == "expand":
+                        lchars = int(body_in.get("limit_chars", 32768))
+                        ltoks = int(body_in["limit_tokens"]) if body_in.get("limit_tokens") is not None else None
+                        tok = str(body_in.get("tokenizer") or DEFAULT_TOKENIZER)
+                        items, trunc = inst.on_expand(
+                            item_ids=list(body_in.get("item_ids") or []),
+                            limit_chars=lchars,
+                            limit_tokens=ltoks,
+                            tokenizer=tok,
+                            virtual_time=vtime,
+                        )
+                        clipped, clip_trunc = _clip_items_to_budget(items, limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok)
+                        res.update(items=clipped, truncated=bool(trunc or clip_trunc))
+                    elif op == "maintain":
+                        inst.on_maintain(budget=body_in.get("budget"), virtual_time=vtime)
+                    elif op == "session_boundary":
+                        inst.on_session_boundary(virtual_time=vtime)
+                    elif op == "export_state":
+                        res["state"] = str(inst.on_export_state(virtual_time=vtime))
+                    elif op == "restore":
+                        inst.on_restore(state=str(body_in.get("state") or ""), virtual_time=vtime)
+                    elif op == "export_artifacts":
+                        res["artifacts"] = list(inst.on_export_artifacts(virtual_time=vtime) or [])
+                    elif op == "inject_artifacts":
+                        res["artifact_ids"] = list(
+                            inst.on_inject_artifacts(artifacts=list(body_in.get("artifacts") or []), virtual_time=vtime) or []
+                        )
+                    elif op == "close":
+                        inst.on_close()
+                        with self._mu:
+                            self._runs.pop(rid_str, None)
+                        res["closed"] = True
+                    else:
+                        return _reply(404, "error", {"code": "unknown_operation", "message": f"unsupported operation: {op}"})
+                    res["costs"] = inst.cost_summary()
+                    if op in {"retrieve", "expand"}:
+                        res["accounting_complete"] = res["costs"]["accounting_complete"]
+                    outcome = _reply(200, "ok", res)
+                    if req_id and op != "close":
+                        sess.replies[cache_key] = outcome
+                    return outcome
+                except Exception as exc:
+                    if op == "reset":
+                        with self._mu:
+                            self._runs.pop(rid_str, None)
+                    return _reply(500, "error", {"code": "backend_error", "message": repr(exc)})
+        finally:
+            with self._mu:
+                sess.pending -= 1
+                sess.last_active = self._clock()
+
+
 def make_memory_backend_http_handler(
     backend_factory: Callable[[], MIBMemoryBackendBase],
     *,
     session_ttl_seconds: float | None = DEFAULT_SESSION_TTL_SECONDS,
     max_active_sessions: int = DEFAULT_MAX_ACTIVE_SESSIONS,
     max_request_bytes: int = MAX_HTTP_REQUEST_BYTES,
+    clock: Callable[[], float] = time.monotonic,
 ):
     """Create a conformant HTTP handler for ``mib-memory-backend/0.2`` (and ``0.1``)."""
-    runs: dict[str, tuple[MIBMemoryBackendBase, float]] = {}
-    mu = threading.Lock()
+    host = MemoryBackendHost(
+        backend_factory,
+        session_ttl_seconds=session_ttl_seconds,
+        max_active_sessions=max_active_sessions,
+        clock=clock,
+    )
     limit_bytes = int(max_request_bytes)
-    template = backend_factory()
-    proto = template.protocol_version
-    mib_ver = "0.2" if proto == PROTOCOL_V2 else "0.1"
-    prefix = "/mib-memory/v0.2" if proto == PROTOCOL_V2 else "/mib-memory/v0.1"
-
-    def _evict_expired(now: float) -> None:
-        if session_ttl_seconds is None:
-            return
-        stale = [rid for rid, (_, ts) in runs.items() if now - ts > session_ttl_seconds]
-        for rid in stale:
-            inst, _ = runs.pop(rid)
-            try:
-                inst.on_close()
-            except Exception:
-                pass
 
     class BackendHandler(BaseHTTPRequestHandler):
         server_version = f"MIBMemoryBackendSDK/{__version__}"
+        backend_host = host
 
         def log_message(self, fmt: str, *args) -> None:
             sys.stderr.write((fmt % args) + "\n")
@@ -357,10 +581,18 @@ def make_memory_backend_http_handler(
             self.wfile.write(raw)
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path.rstrip("/") != f"{prefix}/describe":
+            if self.path.rstrip("/") != f"{host.prefix}/describe":
                 self._write(404, {"error": "not_found"})
                 return
-            self._write(200, {"mib": mib_ver, "protocol": proto, "status": "ok", "body": backend_factory().describe()})
+            self._write(
+                200,
+                {
+                    "mib": host.mib_version,
+                    "protocol": host.protocol_version,
+                    "status": "ok",
+                    "body": backend_factory().describe(),
+                },
+            )
 
         def do_POST(self) -> None:  # noqa: N802
             raw_len = self.headers.get("Content-Length", "0")
@@ -381,97 +613,13 @@ def make_memory_backend_http_handler(
                 self._write(400, {"status": "error", "error": {"code": "invalid_request", "message": repr(exc)}})
                 return
 
-            if not isinstance(req, dict) or not isinstance(req.get("body", {}), dict):
-                self._write(400, {"error": "request and body must be objects"})
+            clean_path = self.path.rstrip("/")
+            op = clean_path.split("/")[-1]
+            if clean_path != f"{host.prefix}/{op}":
+                self._write(404, {"status": "error", "error": {"code": "not_found", "message": "unknown backend route"}})
                 return
-            op = self.path.rstrip("/").split("/")[-1]
-            rid = str(req.get("run_id") or "")
-            req_id = req.get("request_id")
-            vtime = req.get("virtual_time")
-            body_in = req.get("body") or {}
-
-            def _reply(status_code: int, status_str: str, payload: dict[str, Any]) -> None:
-                env = {"mib": req.get("mib", mib_ver), "protocol": req.get("protocol", proto), "run_id": rid, "request_id": req_id, "status": status_str}
-                if status_str == "ok":
-                    env["body"] = payload
-                else:
-                    env["error"] = payload
-                self._write(status_code, env)
-
-            if self.path.rstrip("/") != f"{prefix}/{op}" or req.get("protocol") != proto or req.get("mib") != mib_ver or req.get("operation") != op or not rid:
-                _reply(400, "error", {"code": "invalid_request", "message": "operation or run_id mismatch"})
-                return
-
-            now = time.monotonic()
-            with mu:
-                _evict_expired(now)
-                if op == "reset":
-                    if rid in runs:
-                        _reply(400, "error", {"code": "duplicate_run_id", "message": f"run_id already active: {rid}"})
-                        return
-                    if len(runs) >= max_active_sessions:
-                        _reply(503, "error", {"code": "capacity_exceeded", "message": "max_active_sessions reached"})
-                        return
-                    inst = backend_factory()
-                    runs[rid] = (inst, now)
-                else:
-                    entry = runs.get(rid)
-                    if entry is None:
-                        _reply(400, "error", {"code": "unknown_run_id", "message": f"unknown run_id: {rid}"})
-                        return
-                    inst = entry[0]
-                    runs[rid] = (inst, now)
-
-            try:
-                res: dict[str, Any] = {"accepted": True, "cost_scope": "cumulative_run"}
-                if op == "reset":
-                    inst.on_reset(seed=body_in.get("seed"), virtual_time=vtime)
-                elif op == "observe":
-                    cands = inst.on_observe(body_in.get("observation") or {}, virtual_time=vtime)
-                    if proto == PROTOCOL_V2 and inst.capabilities.get("attention") and cands is not None:
-                        res["attention_candidates"] = list(cands or [])
-                elif op == "retrieve":
-                    lchars = int(body_in.get("limit_chars", 32768))
-                    ltoks = int(body_in["limit_tokens"]) if body_in.get("limit_tokens") is not None else None
-                    tok = str(body_in.get("tokenizer") or DEFAULT_TOKENIZER)
-                    items, trunc = inst.on_retrieve(query=str(body_in.get("query") or ""), limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok, virtual_time=vtime)
-                    clipped, clip_trunc = _clip_items_to_budget(items, limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok)
-                    res.update(items=clipped, truncated=bool(trunc or clip_trunc))
-                elif op == "attention":
-                    cands = inst.on_attention(virtual_time=vtime, observation=body_in.get("observation"))
-                    res["candidates"] = list(cands or [])
-                elif op == "expand":
-                    lchars = int(body_in.get("limit_chars", 32768))
-                    ltoks = int(body_in["limit_tokens"]) if body_in.get("limit_tokens") is not None else None
-                    tok = str(body_in.get("tokenizer") or DEFAULT_TOKENIZER)
-                    items, trunc = inst.on_expand(item_ids=list(body_in.get("item_ids") or []), limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok, virtual_time=vtime)
-                    clipped, clip_trunc = _clip_items_to_budget(items, limit_chars=lchars, limit_tokens=ltoks, tokenizer=tok)
-                    res.update(items=clipped, truncated=bool(trunc or clip_trunc))
-                elif op == "maintain":
-                    inst.on_maintain(budget=body_in.get("budget"), virtual_time=vtime)
-                elif op == "session_boundary":
-                    inst.on_session_boundary(virtual_time=vtime)
-                elif op == "export_state":
-                    res["state"] = str(inst.on_export_state(virtual_time=vtime))
-                elif op == "restore":
-                    inst.on_restore(state=str(body_in.get("state") or ""), virtual_time=vtime)
-                elif op == "close":
-                    inst.on_close()
-                    with mu:
-                        runs.pop(rid, None)
-                    res["closed"] = True
-                else:
-                    _reply(404, "error", {"code": "unknown_operation", "message": f"unsupported operation: {op}"})
-                    return
-                res["costs"] = inst.cost_summary()
-                if op in {"retrieve", "expand"}:
-                    res["accounting_complete"] = res["costs"]["accounting_complete"]
-                _reply(200, "ok", res)
-            except Exception as exc:
-                if op == "reset":
-                    with mu:
-                        runs.pop(rid, None)
-                _reply(500, "error", {"code": "backend_error", "message": repr(exc)})
+            status_code, payload = host.dispatch(req, expected_op=op)
+            self._write(status_code, payload)
 
     return BackendHandler
 
@@ -486,12 +634,39 @@ def serve_memory_backend_http(
     server.serve_forever()
 
 
+def serve_memory_backend_stdio(
+    backend_factory: Callable[[], MIBMemoryBackendBase],
+    **kwargs: Any,
+) -> int:
+    """Serve a ``MIBMemoryBackendBase`` over JSON Lines stdio for sandboxed Track A runs."""
+    host = MemoryBackendHost(backend_factory, **kwargs)
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            req = json.loads(raw)
+            _, resp = host.dispatch(req)
+        except Exception as exc:
+            resp = {
+                "mib": host.mib_version,
+                "protocol": host.protocol_version,
+                "status": "error",
+                "error": {"code": "invalid_request", "message": repr(exc)},
+            }
+        sys.stdout.write(json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
 __all__ = [
     "MIBAgentBase",
     "MIBMemoryBackendBase",
+    "MemoryBackendHost",
     "make_memory_backend_http_handler",
     "mib_agent",
     "reminder_emission",
     "serve_memory_backend_http",
+    "serve_memory_backend_stdio",
     "structured_answer",
 ]

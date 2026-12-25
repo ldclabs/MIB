@@ -363,6 +363,14 @@
             "budget_tokenizer": {
               "const": "o200k_base"
             },
+            "max_persisted_bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_persisted_tokens": {
+              "type": "integer",
+              "minimum": 1
+            },
             "discourse_mode": {
               "enum": [
                 "sentence",

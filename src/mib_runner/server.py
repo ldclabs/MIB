@@ -7,10 +7,21 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from .protocol import AgentHost, DEFAULT_MAX_ACTIVE_SESSIONS, DEFAULT_SESSION_TTL_SECONDS, error_response
+from .protocol import (
+    AgentHost,
+    DEFAULT_MAX_ACTIVE_SESSIONS,
+    DEFAULT_SESSION_TTL_SECONDS,
+    PROTOCOL,
+    PROTOCOL_V2,
+    error_response,
+)
 from .transports import MAX_HTTP_RESPONSE_BYTES
 
 MAX_HTTP_REQUEST_BYTES = MAX_HTTP_RESPONSE_BYTES
+_AGENT_PATH_PREFIXES = {
+    "/mib-agent/v0.1": ("0.1", PROTOCOL),
+    "/mib-agent/v0.2": ("0.2", PROTOCOL_V2),
+}
 
 
 def serve_stdio(agent_factory: Callable[[], Any]) -> int:
@@ -23,7 +34,7 @@ def serve_stdio(agent_factory: Callable[[], Any]) -> int:
             req = json.loads(raw)
             resp = host.dispatch(req)
         except Exception as exc:
-            resp = error_response({}, "invalid_request", repr(exc))
+            resp = error_response({}, "invalid_request", repr(exc), default_protocol=host.default_protocol)
         sys.stdout.write(json.dumps(resp, separators=(",", ":"), ensure_ascii=False) + "\n")
         sys.stdout.flush()
     return 0
@@ -46,7 +57,7 @@ def make_http_handler(
         raise ValueError("max_request_bytes must be positive")
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "MIBAgentHTTP/0.1"
+        server_version = "MIBAgentHTTP/0.2"
         agent_host = host
 
         def log_message(self, fmt: str, *args) -> None:
@@ -61,15 +72,39 @@ def make_http_handler(
             self.end_headers()
             self.wfile.write(body)
 
-        def _operation(self) -> str:
-            return self.path.rstrip("/").split("/")[-1]
+        def _route(self) -> tuple[str | None, str | None, str]:
+            clean = self.path.split("?", 1)[0].rstrip("/")
+            for prefix, (mib_ver, proto) in _AGENT_PATH_PREFIXES.items():
+                if clean.startswith(prefix + "/"):
+                    op = clean[len(prefix) + 1 :]
+                    if "/" not in op and op:
+                        return mib_ver, proto, op
+            # Allow bare /<op> fallback for minimalist unit tests while keeping
+            # strict prefix discrimination for /mib-agent/v0.1 vs /mib-agent/v0.2.
+            parts = [p for p in clean.split("/") if p]
+            if len(parts) == 1:
+                mib_ver = "0.2" if host.default_protocol == PROTOCOL_V2 else "0.1"
+                return mib_ver, host.default_protocol, parts[0]
+            return None, None, ""
 
         def do_GET(self) -> None:  # noqa: N802
-            op = self._operation()
-            if op != "describe":
+            mib_ver, proto, op = self._route()
+            if op != "describe" or proto is None or mib_ver is None:
                 self._write(404, {"error": "not_found"})
                 return
-            req = {"mib": "0.1", "protocol": "mib-agent/0.1", "request_id": "describe", "run_id": "descriptor", "operation": "describe", "body": {}}
+            # A v0.1-only agent must not masquerade on the v0.2 discovery endpoint;
+            # v0.2 agents accept v0.1 discovery for backward compatibility.
+            if proto == PROTOCOL_V2 and host.default_protocol != PROTOCOL_V2:
+                self._write(404, {"error": "not_found"})
+                return
+            req = {
+                "mib": mib_ver,
+                "protocol": proto,
+                "request_id": "describe",
+                "run_id": "descriptor",
+                "operation": "describe",
+                "body": {},
+            }
             self._write(200, host.dispatch(req))
 
         def do_POST(self) -> None:  # noqa: N802
@@ -77,28 +112,31 @@ def make_http_handler(
             try:
                 length = int(raw_len)
             except (TypeError, ValueError):
-                self._write(400, error_response({}, "invalid_request", f"invalid Content-Length: {raw_len!r}"))
+                self._write(400, error_response({}, "invalid_request", f"invalid Content-Length: {raw_len!r}", default_protocol=host.default_protocol))
                 return
             if length < 0:
-                self._write(400, error_response({}, "invalid_request", "negative Content-Length"))
+                self._write(400, error_response({}, "invalid_request", "negative Content-Length", default_protocol=host.default_protocol))
                 return
             if length > limit_bytes:
                 self._write(
                     413,
-                    error_response({}, "payload_too_large", f"request body exceeded {limit_bytes} bytes"),
+                    error_response({}, "payload_too_large", f"request body exceeded {limit_bytes} bytes", default_protocol=host.default_protocol),
                 )
+                return
+            mib_ver, proto, op = self._route()
+            if not op or proto is None:
+                self._write(404, {"error": "not_found"})
                 return
             try:
                 req = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
             except Exception as exc:
-                self._write(400, error_response({}, "invalid_request", repr(exc)))
+                self._write(400, error_response({}, "invalid_request", repr(exc), default_protocol=proto))
                 return
             if not isinstance(req, dict):
-                self._write(400, error_response({}, "invalid_request", "request body must be a JSON object"))
+                self._write(400, error_response({}, "invalid_request", "request body must be a JSON object", default_protocol=proto))
                 return
-            op = self._operation()
             if req.get("operation") != op:
-                self._write(400, error_response(req, "invalid_request", "URL operation does not match request.operation"))
+                self._write(400, error_response(req, "invalid_request", "URL operation does not match request.operation", default_protocol=proto))
                 return
             resp = host.dispatch(req)
             self._write(200 if resp.get("status") == "ok" else 400, resp)

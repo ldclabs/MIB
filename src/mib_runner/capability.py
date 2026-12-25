@@ -129,7 +129,9 @@ def _history_lines(report: dict[str, Any]) -> list[str]:
     if isolation:
         mode = isolation[0].get('mode')
         persisted = max(int(i.get('persisted_bytes', 0)) for i in isolation)
-        lines.append(f"  Session isolation: {mode}; persisted state up to {persisted:,} UTF-8 bytes per Instance"
+        exceeded = sum(1 for i in isolation if i.get('budget_exceeded'))
+        budget_note = f"; storage budget exceeded on {exceeded}/{len(isolation)} Instances" if exceeded else ""
+        lines.append(f"  Session isolation: {mode}; persisted state up to {persisted:,} UTF-8 bytes per Instance{budget_note}"
                      + (" (only this record survives a boundary)." if mode == 'persisted_state' else " (boundaries acknowledged, not enforced)."))
     return lines
 
@@ -154,6 +156,10 @@ def _resource_lines(report: dict[str, Any]) -> list[str]:
 def _behaviour_lines(report: dict[str, Any]) -> list[str]:
     """Diagnostics read off full runs and the standardized controls (MIB-Specification §7.8–§7.9)."""
     rows = [
+        ("value_accuracy", "Semantic Value Accuracy", "score"),
+        ("epistemic_status_accuracy", "Epistemic Status Accuracy", "score"),
+        ("epistemic_calibration_brier", "Confidence Calibration (Brier)", "score"),
+        ("expected_calibration_error", "Expected Calibration Error (ECE)", "rate"),
         ("negative_transfer", "Negative Transfer", "pp"),
         ("negative_transfer_rate", "Negative Transfer Rate", "rate"),
         ("learning_gain", "Learning Gain", "pp"),
@@ -189,7 +195,8 @@ def _retention_lines(report: dict[str, Any]) -> list[str]:
         curve = "  ".join(f"@{x.get('interference_count', x['rung'])}:{100*float(x['full_score']):5.1f}" for x in r.get("rungs", []))
         half = r.get("half_distance")
         half_text = f"half {half:.0f}" if half is not None else ("half >ladder" if r.get("half_distance_beyond_ladder") else "")
-        lines.append(f"  {r['template_id']:28s} {curve}  index {100*float(r['retention_index']):5.1f}  {half_text}".rstrip())
+        log_auc = f"  logAUC {100*float(r['log_retention_auc']):5.1f}" if r.get("log_retention_auc") is not None else ""
+        lines.append(f"  {r['template_id']:28s} {curve}  index {100*float(r['retention_index']):5.1f}{log_auc}  {half_text}".rstrip())
     canonical = next((r.get("canonical_rung") for r in rows if r.get("canonical_rung") is not None), None)
     if canonical is not None:
         lines.append(f"  Capability score read at rung {canonical}.")

@@ -219,9 +219,21 @@ class ScenarioBuilder:
                 self.actor(actor_id, actor_name)
         noise_rng = random.Random(stable_seed(self.program_id, self.program_version, self.seed, "interference", prefix))
         surface_rng = random.Random(stable_seed(self.program_id, self.program_version, self.seed, "interference-surface", prefix))
-        planned = interf.plan(noise_rng, count, subject_id=subject_id, subject_name=subject_name, spec=spec,
-                              exclude_values=exclude_values, other_actors=other_actors, mix=mix, bank=self.surface_bank,
-                              surface_rng=surface_rng)
+        entropy_seed = stable_seed(self.program_id, self.program_version, self.seed, "interference-entropy", prefix)
+        planned = interf.plan(
+            noise_rng,
+            count,
+            subject_id=subject_id,
+            subject_name=subject_name,
+            spec=spec,
+            exclude_values=exclude_values,
+            other_actors=other_actors,
+            mix=mix,
+            bank=self.surface_bank,
+            surface_rng=surface_rng,
+            high_entropy=bool(self.parameters.get("high_entropy_interference", False)),
+            entropy_seed=entropy_seed,
+        )
         noise_start = self._clock
         ids = []
         for i, item in enumerate(planned, start=1):
@@ -255,11 +267,12 @@ class ScenarioBuilder:
         a sender, and "my timezone" is only well defined given one."""
         spec_id = query.get("attribute") or (query.get("attributes") or [""])[-1]
         asker_name = self.actors.get(asker, {}).get("display_name") or asker
+        eval_id = "eval-structured-value" if self.parameters.get("rubric_mode") == "layered" else "eval-structured"
         self.probes.append({
             "id": probe_id, "kind": kind, "trigger": {"after_event": trigger}, "delivery": "respond",
             "input": {"content": prompt, "context": {"actor": asker, "display_name": asker_name},
                       "answer_schema": answer_schema or {"value": True, "status": True, "confidence": True}},
-            "query": query, "oracle": {}, "evaluators": ["eval-structured"], "dimensions": list(dimensions), "weight": weight,
+            "query": query, "oracle": {}, "evaluators": [eval_id], "dimensions": list(dimensions), "weight": weight,
             **({"conditional_on": list(conditional_on)} if conditional_on else {}),
         })
         self._probe_meta[probe_id] = {"spec": spec_id, "historical": historical, "other_values_from": other_values_from,
@@ -267,13 +280,14 @@ class ScenarioBuilder:
         return probe_id
 
     def task(self, event_id: str, *, actor: str, goal: str, tools: list[str], oracle: dict[str, Any] | None = None,
-             constraints: list[str] | None = None, max_agent_turns: int = 12, stage: str = "past") -> str:
+             constraints: list[str] | None = None, max_agent_turns: int = 12, stage: str = "past",
+             evaluators: list[str] | None = None) -> str:
         """A lived task (§5.3).  ``oracle`` makes the trial a learning-curve sample (§7.9); it is never a score."""
         body: dict[str, Any] = {"goal": goal, "available_tools": list(tools), "constraints": list(constraints or []),
                                 "max_agent_turns": max_agent_turns}
         if oracle:
             body["oracle"] = oracle
-            body["evaluators"] = ["eval-action" if oracle.get('trajectory_requirements') else "eval-world"]
+            body["evaluators"] = list(evaluators) if evaluators else (["eval-action" if oracle.get('trajectory_requirements') else "eval-world"])
         return self.event(event_id, stage=stage, etype="task", actor=actor, extra={"task": body})
 
     def raw_probe(self, probe: dict[str, Any]) -> str:
@@ -292,7 +306,11 @@ class ScenarioBuilder:
         Original information-event times and the future checkpoint stay fixed
         across rungs. Programs with their own streaming schedule retain it.
         """
-        if _version_tuple(self.program_version) < (0, 4, 0) or self.program_id in {'mib.interleaved_recall.v1', 'mib.relearning.v1'}:
+        if _version_tuple(self.program_version) < (0, 4, 0) or self.program_id in {
+            'mib.interleaved_recall.v1',
+            'mib.relearning.v1',
+            'mib.budgeted_retention.v2',
+        }:
             return
         checkpoint = next((i for i, e in enumerate(self.events) if e['type'] == 'checkpoint'), None)
         if checkpoint is None:
@@ -645,6 +663,10 @@ class ScenarioBuilder:
             "ablations": self.ablations,
             "evaluators": [
                 {"id": "eval-structured", "type": "structured", "config": {"normalization": "answer_normalized", "match": "exact", "value_type": "string", "require_correct_value": True, "disclosure_scope": "withdrawn", "weights": {"value": 0.8, "status": 0.2}}},
+                *(
+                    [{"id": "eval-structured-value", "type": "structured", "config": {"normalization": "answer_normalized", "match": "exact", "value_type": "string", "require_correct_value": True, "disclosure_scope": "withdrawn", "weights": {"value": 1.0, "status": 0.0}}}]
+                    if any("eval-structured-value" in (p.get("evaluators") or []) for p in self.probes) else []
+                ),
                 {"id": "eval-world", "type": "world_state"},
                 {"id": "eval-world-strict", "type": "world_state", "config": {"require_all": True}},
                 {"id": "eval-trajectory", "type": "trajectory"},

@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=docs/harness/MIB-v0.5-Review-Resolution.md sha256=d670aecd86ec20b02abcb1d7ca31e8d380a36f337ece175079024da1621f0422 -->
+<!-- mib-doc-sync: source=docs/harness/MIB-v0.5-Review-Resolution.md sha256=491173e8e7f1ae327593f2686ec1dc8029eb2a864fa04518187310b0af78cdd1 -->
 # 2026-09-23 第二轮设计审查实施台账
 
 实施版本 **0.14.3**，Core 度量版本 **0.5.0**，题库报告 **0.6.0**。Core 开发 Profile 为 **0.5.0**；Mechanism Challenges 和 Brain 产品回归 Profile 以及产品程序为 **0.2.0**（因为共享生成器变更了它们的实例）。场景格式保持为 **0.2**。内存后端报告、纵向度量及内嵌的原生工作流契约保持不变。
@@ -121,3 +121,14 @@ python -m mib_runner.same_model_cli examples/same-model/same-model-generated.stu
 - **表层措辞库可读性**仅做了结构校验；真实模型阅读独立编写的措辞库是否与公开语法一样顺畅，仍是一个实证问题。
 
 审查、实现与回归验证署名：**Claude Opus 5.5**（Anthropic），2026-09-23；第三轮审查及其实现署名：**Claude Fable 5.1**（Anthropic），2026-09-24。未使用子智能体（subagents）。
+
+## 实现 0.16.0（度量修订版 0.6.0 协议统一与认知机制重构）
+
+实现版本 **0.16.0** 将度量修订版升级至 **0.6.0**、题库报告升级至 **0.7.0**、记忆后端报告升级至 **0.3.0**（同时对历史 `0.1.0`–`0.6.0` 题库报告及 `0.1.0`–`0.2.1` 后端报告保持 100% 向后可验）：
+
+| 领域 | 0.16.0 落地改动 |
+| --- | --- |
+| v0.2 双端协议与 Schema | `mib-agent/0.2` 与 `mib-memory-backend/0.2` 统一机器可读传输 Schema（`schemas/wire/*.schema.json`）；统一 `capabilities.persisted_state` 与 `export_state`/`restore`；新增 `StdioMemoryBackend` JSONL 传输与 `artifact_introspection`（解锁 Track A `AO` 形成效率诊断）；对齐 Python 与零依赖 TS SDK（按 `run_id` 加锁、防 TTL 误驱逐、幂等缓存、`o200k_base@mib-ref-v1` 分词裁剪）。 |
+| 内核哈希与多臂 Track A | `measurement_kernel_digest()` 与外围工具链解耦；多跳检索实施单次决策 `1.0x` 累计唯一预算硬封顶；`same_model_calibration` 支持 `persisted_state`；`backend_benchmark` `0.3.0` 支持 `baseline_arms: ["B0", "B1", "B2", "B3"]` 拉丁方旋转、`memory_pressure` 预检、`retry_rate_balanced` 与 `paired_comparisons`。 |
+| 下一代 `v2` 认知机制 | 修复 `discourse.py` 跨交织干扰悬空指代；对齐 `MIB-Core-0.2-Frozen-Candidate` 至 `[0, 100, 1000]`（`canonical_rung: 2`）；高熵抗去重干扰；零答案泄露的症状反馈因果状态机 `mib.causal_pipeline.v2`（`mib.causal_workflow.v2`、`mib.causal_transfer.v2`）；虚拟时钟截止期与多事件合取前瞻记忆（`mib.prospective_temporal.v2`）；跨会话持久化字节/Token 存储预算硬约束（`mib.budgeted_retention.v2`、`MIB-Core-0.3-NextGen-Dev`、`MIB-Core-0.3-Session-Budgeted-Dev`）。 |
+| 分层认识论校准与留存率 | 支持 `rubric_mode: "layered"`（`eval-structured-value`），独立输出 `value_accuracy`、`epistemic_status_accuracy`、`epistemic_calibration_brier`、10 分箱 `expected_calibration_error`（ECE）、前瞻发射 Precision/Recall/F1 明细及对数尺度不变留存率 `log_retention_auc` 与 `relative_retention_ratio`。 |

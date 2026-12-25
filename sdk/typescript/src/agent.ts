@@ -1,4 +1,4 @@
-import http from "node:http";
+import http, { type Server as HttpServer } from "node:http";
 import readline from "node:readline";
 import type {
   ActStep,
@@ -13,14 +13,17 @@ export const DEFAULT_MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_SESSION_TTL_MS = 3600 * 1000;
 export const DEFAULT_MAX_ACTIVE_SESSIONS = 256;
 
+const SUPPORTED_AGENT_PROTOCOLS = new Set(["mib-agent/0.1", "mib-agent/0.2"]);
+
 export interface MIBAgent {
-  describe(): AgentDescriptor;
+  describe?(): AgentDescriptor;
   reset(args: { runId: string; seed: string | number | null; virtualTime: string | null }): Promise<{ accepted: true }> | { accepted: true };
   observe(args: { runId: string; requestId: string; observation: Observation }): Promise<{ accepted: true; emissions?: Array<ReminderEmission | Record<string, unknown>> }> | { accepted: true; emissions?: Array<ReminderEmission | Record<string, unknown>> };
-  respond(args: { runId: string; requestId: string; interactionId: string; input: Record<string, unknown>; virtualTime: string | null }): Promise<AgentOutput> | AgentOutput;
+  respond?(args: { runId: string; requestId: string; interactionId: string; input: Record<string, unknown>; virtualTime: string | null }): Promise<AgentOutput> | AgentOutput;
   act?(args: { runId: string; requestId: string; taskId: string; goal: string | null; constraints: string[]; tools: Array<Record<string, unknown>>; continuation: boolean; virtualTime: string | null }): Promise<ActStep> | ActStep;
   maintain?(args: { runId: string; requestId: string; budget: string | null; virtualTime: string | null }): Promise<{ accepted: boolean }> | { accepted: boolean };
   sessionBoundary?(args: { runId: string; requestId: string; virtualTime: string | null }): Promise<{ accepted: boolean; persisted_state?: string }> | { accepted: boolean; persisted_state?: string };
+  exportState?(args: { runId: string; requestId: string; virtualTime: string | null }): Promise<{ state: string }> | { state: string };
   restore?(args: { runId: string; requestId: string; state: string; virtualTime: string | null }): Promise<{ accepted: boolean }> | { accepted: boolean };
   close?(args: { runId: string }): Promise<void> | void;
 }
@@ -36,10 +39,14 @@ export class AgentHost {
   private readonly pending = new Map<string, Promise<ProtocolEnvelope>>();
   private readonly ttlMs: number | null;
   private readonly maxSessions: number;
+  public readonly defaultProtocol: "mib-agent/0.1" | "mib-agent/0.2";
 
   constructor(private readonly factory: () => MIBAgent, opts?: AgentHostOptions) {
     this.ttlMs = opts?.sessionTtlMs === undefined ? DEFAULT_SESSION_TTL_MS : opts.sessionTtlMs;
     this.maxSessions = opts?.maxActiveSessions ?? DEFAULT_MAX_ACTIVE_SESSIONS;
+    const sample = factory();
+    const desc = sample.describe?.();
+    this.defaultProtocol = desc?.protocol === "mib-agent/0.1" ? "mib-agent/0.1" : "mib-agent/0.2";
   }
 
   private evictExpired(): void {
@@ -55,7 +62,7 @@ export class AgentHost {
 
   async dispatch(req: ProtocolEnvelope): Promise<ProtocolEnvelope> {
     this.evictExpired();
-    const rid = req.run_id;
+    const rid = req.run_id ?? "";
     const key = JSON.stringify([req.operation, req.request_id]);
     const perform = async () => {
       const session = this.sessions.get(rid);
@@ -68,7 +75,9 @@ export class AgentHost {
       const current = this.sessions.get(rid);
       if (current) {
         current.touchedAt = performance.now();
-        if (req.request_id && reply.status === "ok") current.replies.set(key, reply);
+        if (req.request_id && reply.status === "ok" && req.operation !== "close") {
+          current.replies.set(key, reply);
+        }
       }
       return reply;
     };
@@ -82,9 +91,12 @@ export class AgentHost {
   }
 
   private async dispatchOnce(req: ProtocolEnvelope): Promise<ProtocolEnvelope> {
+    const reqProto = req.protocol && SUPPORTED_AGENT_PROTOCOLS.has(req.protocol) ? req.protocol : this.defaultProtocol;
+    const defaultMib: "0.1" | "0.2" = reqProto === "mib-agent/0.2" ? "0.2" : "0.1";
+    const mibVer: "0.1" | "0.2" = req.mib === "0.1" || req.mib === "0.2" ? req.mib : defaultMib;
     const base = {
-      mib: req.mib ?? "0.1",
-      protocol: req.protocol ?? "mib-agent/0.1",
+      mib: mibVer,
+      protocol: reqProto,
       run_id: req.run_id ?? "",
       request_id: req.request_id ?? "",
     };
@@ -94,7 +106,28 @@ export class AgentHost {
 
     try {
       if (op === "describe") {
-        return { ...base, status: "ok", body: this.factory().describe() as unknown as Record<string, unknown> };
+        const inst = this.factory();
+        const descriptor = inst.describe
+          ? inst.describe()
+          : {
+              protocol: this.defaultProtocol,
+              implementation: { name: "MIB TypeScript Agent", version: "0.2.0" },
+              track_support: ["integrated_agent"],
+              capabilities: {
+                observe: true,
+                respond: true,
+                act: Boolean(inst.act),
+                runner_managed_tools: Boolean(inst.act),
+                virtual_time: true,
+                seedable: true,
+                structured_output: true,
+                spontaneous_emissions: false,
+                maintenance: Boolean(inst.maintain),
+                session_boundary: Boolean(inst.sessionBoundary),
+                persisted_state: Boolean(inst.restore),
+              },
+            };
+        return { ...base, status: "ok", body: descriptor as unknown as Record<string, unknown> };
       }
       if (op === "reset") {
         const existing = this.sessions.get(base.run_id);
@@ -103,7 +136,7 @@ export class AgentHost {
           await existing.agent.close?.({ runId: base.run_id });
         }
         if (this.sessions.size >= this.maxSessions) {
-          return { ...base, status: "error", error: { code: "capacity_exceeded", message: "maxActiveSessions reached" } };
+          return { ...base, status: "error", error: { code: "capacity_exceeded", message: "maxActiveSessions reached", retryable: true } };
         }
         const agent = this.factory();
         this.sessions.set(base.run_id, { agent, touchedAt: performance.now(), replies: new Map() });
@@ -127,13 +160,15 @@ export class AgentHost {
         return { ...base, status: "ok", body: out as unknown as Record<string, unknown> };
       }
       if (op === "respond") {
-        const output = await agent.respond({
-          runId: base.run_id,
-          requestId: base.request_id,
-          interactionId: String(body.interaction_id ?? ""),
-          input: (body.input as Record<string, unknown>) ?? {},
-          virtualTime: vtime,
-        });
+        const output: AgentOutput = agent.respond
+          ? await agent.respond({
+              runId: base.run_id,
+              requestId: base.request_id,
+              interactionId: String(body.interaction_id ?? ""),
+              input: (body.input as Record<string, unknown>) ?? {},
+              virtualTime: vtime,
+            })
+          : { type: "abstention", content: "respond not implemented" };
         return { ...base, status: "ok", body: { interaction_id: body.interaction_id, output } };
       }
       if (op === "act") {
@@ -163,6 +198,13 @@ export class AgentHost {
           : { accepted: false };
         return { ...base, status: "ok", body: out as unknown as Record<string, unknown> };
       }
+      if (op === "export_state") {
+        if (!agent.exportState) {
+          return { ...base, status: "error", error: { code: "unsupported_operation", message: "export_state not supported" } };
+        }
+        const out = await agent.exportState({ runId: base.run_id, requestId: base.request_id, virtualTime: vtime });
+        return { ...base, status: "ok", body: out as unknown as Record<string, unknown> };
+      }
       if (op === "restore") {
         const out = agent.restore
           ? await agent.restore({ runId: base.run_id, requestId: base.request_id, state: String(body.state ?? ""), virtualTime: vtime })
@@ -185,9 +227,22 @@ export class AgentHost {
 export function serveAgentHttp(
   factory: () => MIBAgent,
   opts?: AgentHostOptions & { host?: string; port?: number }
-): http.Server {
+): HttpServer {
   const host = new AgentHost(factory, opts);
   const maxBytes = opts?.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
+
+  const routePath = (rawUrl: string): { mib: "0.1" | "0.2"; protocol: string; op: string } | null => {
+    const clean = rawUrl.split("?")[0].replace(/\/+$/, "");
+    if (clean.startsWith("/mib-agent/v0.2/")) {
+      const op = clean.slice("/mib-agent/v0.2/".length);
+      return op && !op.includes("/") ? { mib: "0.2", protocol: "mib-agent/0.2", op } : null;
+    }
+    if (clean.startsWith("/mib-agent/v0.1/")) {
+      const op = clean.slice("/mib-agent/v0.1/".length);
+      return op && !op.includes("/") ? { mib: "0.1", protocol: "mib-agent/0.1", op } : null;
+    }
+    return null;
+  };
 
   const server = http.createServer(async (req, res) => {
     const writeJson = (status: number, payload: unknown) => {
@@ -196,19 +251,34 @@ export function serveAgentHttp(
       res.end(data);
     };
 
-    const op = (req.url ?? "").replace(/\/+$/, "").split("/").pop() ?? "";
+    const routed = routePath(req.url ?? "");
     if (req.method === "GET") {
-      if (op !== "describe") {
+      if (!routed || routed.op !== "describe") {
         writeJson(404, { error: "not_found" });
         return;
       }
-      const resp = await host.dispatch({ mib: "0.1", protocol: "mib-agent/0.1", run_id: "descriptor", request_id: "describe", operation: "describe", body: {} });
+      if (routed.protocol === "mib-agent/0.2" && host.defaultProtocol !== "mib-agent/0.2") {
+        writeJson(404, { error: "not_found" });
+        return;
+      }
+      const resp = await host.dispatch({
+        mib: routed.mib,
+        protocol: routed.protocol,
+        run_id: "descriptor",
+        request_id: "describe",
+        operation: "describe",
+        body: {},
+      });
       writeJson(200, resp);
       return;
     }
 
     if (req.method !== "POST") {
       writeJson(405, { error: "method_not_allowed" });
+      return;
+    }
+    if (!routed) {
+      writeJson(404, { error: "not_found" });
       return;
     }
 
@@ -241,7 +311,7 @@ export function serveAgentHttp(
       writeJson(400, { status: "error", error: { code: "invalid_request", message: String(err) } });
       return;
     }
-    if (!payload || typeof payload !== "object" || payload.operation !== op || !payload.run_id) {
+    if (!payload || typeof payload !== "object" || payload.operation !== routed.op || !payload.run_id) {
       writeJson(400, { status: "error", error: { code: "invalid_request", message: "URL operation mismatch" } });
       return;
     }
@@ -259,12 +329,19 @@ export function serveAgentStdio(factory: () => MIBAgent, opts?: AgentHostOptions
   rl.on("line", async (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
+    let resp: ProtocolEnvelope;
     try {
-      const req = JSON.parse(trimmed) as ProtocolEnvelope;
-      const resp = await host.dispatch(req);
-      process.stdout.write(JSON.stringify(resp) + "\n");
+      const parsed = JSON.parse(trimmed) as ProtocolEnvelope;
+      resp = await host.dispatch(parsed);
     } catch (err) {
-      process.stdout.write(JSON.stringify({ status: "error", error: { code: "invalid_request", message: String(err) } }) + "\n");
+      const mibVer = host.defaultProtocol === "mib-agent/0.2" ? "0.2" : "0.1";
+      resp = {
+        mib: mibVer,
+        protocol: host.defaultProtocol,
+        status: "error",
+        error: { code: "invalid_request", message: String(err) },
+      };
     }
+    process.stdout.write(JSON.stringify(resp) + "\n");
   });
 }

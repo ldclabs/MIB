@@ -26,6 +26,13 @@
         "required": ["evaluation_policy"],
         "properties": {"evaluation_policy": {"required": ["runner_source_digest"]}}
       }
+    },
+    {
+      "if": {"properties": {"report_version": {"const": "0.7.0"}}},
+      "then": {
+        "required": ["evaluation_policy"],
+        "properties": {"evaluation_policy": {"required": ["measurement_kernel_digest", "runner_source_digest"]}}
+      }
     }
   ],
   "properties": {
@@ -185,6 +192,17 @@
           },
           "retention_index": {
             "type": "number"
+          },
+          "log_retention_auc": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "relative_retention_ratio": {
+            "type": [
+              "number",
+              "null"
+            ]
           },
           "half_distance": {
             "type": [
@@ -410,6 +428,10 @@
           "items": {
             "type": "object"
           }
+        },
+        "measurement_kernel_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
         },
         "runner_source_digest": {
           "type": "string"
@@ -908,6 +930,7 @@
               "tool_error",
               "evaluator_error",
               "prerequisite_failed",
+              "storage_budget_exceeded",
               "custom"
             ]
           }
@@ -1051,6 +1074,7 @@
               "tool_error",
               "evaluator_error",
               "prerequisite_failed",
+              "storage_budget_exceeded",
               "custom"
             ]
           }
@@ -1474,6 +1498,21 @@
             "persisted_bytes": {
               "type": "integer",
               "minimum": 0
+            },
+            "persisted_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_persisted_bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_persisted_tokens": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "budget_exceeded": {
+              "type": "boolean"
             }
           },
           "description": "Session boundaries of this run. Under persisted_state the Runner rebuilt the Agent and restored only persisted_bytes of state."
@@ -1705,6 +1744,21 @@
             "persisted_bytes": {
               "type": "integer",
               "minimum": 0
+            },
+            "persisted_tokens": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_persisted_bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "max_persisted_tokens": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "budget_exceeded": {
+              "type": "boolean"
             }
           },
           "description": "Session boundaries of this run. Under persisted_state the Runner rebuilt the Agent and restored only persisted_bytes of state."
@@ -2047,7 +2101,11 @@
             "consolidation_benefit",
             "memory_related_error_rate",
             "memory_harm_effect",
-            "negative_transfer_effect"
+            "negative_transfer_effect",
+            "value_accuracy",
+            "epistemic_status_accuracy",
+            "epistemic_calibration_brier",
+            "expected_calibration_error"
           ]
         },
         "value": {
@@ -2334,7 +2392,11 @@
                   "consolidation_benefit",
                   "memory_related_error_rate",
                   "memory_harm_effect",
-                  "negative_transfer_effect"
+                  "negative_transfer_effect",
+                  "value_accuracy",
+                  "epistemic_status_accuracy",
+                  "epistemic_calibration_brier",
+                  "expected_calibration_error"
                 ]
               },
               "value": {

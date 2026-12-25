@@ -237,7 +237,7 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
     if report.get("kind") != "MIBReport":
         return {"valid": False, "errors": ["unsupported report kind"]}
     errors: list[str] = []
-    if report.get("report_version") not in {"0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0"}:
+    if report.get("report_version") not in {"0.1.0", "0.1.1", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "0.6.0", "0.7.0"}:
         errors.append("unsupported report version")
     from .adapter_contract import verify_run_contract
     aggregates = report.get("aggregates", {})
@@ -246,7 +246,7 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
     dimension_rows = aggregates.get("dimensions", [])
     runs = (report.get("results") or {}).get("runs") or []
     level = "full" if runs else "aggregates_only"
-    current_pack = report.get("report_version") == "0.6.0"
+    current_pack = report.get("report_version") in {"0.6.0", "0.7.0"}
     if current_pack and not runs and (report.get("scope") == "internal" or report["results"].get("redacted") is not True):
         errors.append("unredacted pack report has no run evidence")
     instance_ids = [row['scenario_instance_id'] for row in instance_rows]
@@ -279,7 +279,7 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
     if runs:
         runs_by_iid: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in runs:
-            errors.extend(verify_run_contract(r, required=report.get("report_version") in {"0.1.1", "0.4.0", "0.5.0", "0.6.0"}))
+            errors.extend(verify_run_contract(r, required=report.get("report_version") in {"0.1.1", "0.4.0", "0.5.0", "0.6.0", "0.7.0"}))
             recomputed = scenario_score_from_probes(r.get("probe_results", []))
             stored = float(r.get("scenario_score", 0.0))
             ok = close(recomputed, stored)
@@ -301,7 +301,7 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
                     errors.append(f"run {actual.get('run_id')}: causal validity differs from lifecycle/pair evidence")
             runs_by_iid[iid] = rebuilt_runs
         participant = report.get("efficiency", {}).get("participant_reported", {})
-        if report.get("report_version") in {"0.4.0", "0.5.0", "0.6.0"}:
+        if report.get("report_version") in {"0.4.0", "0.5.0", "0.6.0", "0.7.0"}:
             expected_costs = [{"run_id": r["run_id"], "last_snapshot": r.get("adapter_contract", {}).get("reported_costs_last")} for r in runs]
             if participant.get("per_run_costs") != expected_costs or participant.get("total_cost") is not None or participant.get("accounting_complete") is not False:
                 errors.append("participant reported cost summary differs from cumulative/unknown evidence")
@@ -328,10 +328,12 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
             if not ok:
                 errors.append(f"instance {iid} full_score: stored={inst['full_score']} recomputed={recomputed_full}")
             # Tolerances travel on the Run Artifacts, so no Scenario body is needed.
-            metrics = paired_causal_metrics(rr) + full_run_metrics(full_runs)
+            is_070 = report.get("report_version") == "0.7.0"
+            metrics_expected = paired_causal_metrics(rr) + full_run_metrics(full_runs, include_epistemic_calibration=is_070)
+            metrics_all = paired_causal_metrics(rr) + full_run_metrics(full_runs, include_epistemic_calibration=True)
             if current_pack:
-                check(f'instance {iid} causal_metrics', inst.get('causal_metrics'), metrics)
-            recomputed_metrics = {m["name"]: float(m["value"]) for m in metrics}
+                check(f'instance {iid} causal_metrics', inst.get('causal_metrics'), metrics_expected)
+            recomputed_metrics = {m["name"]: float(m["value"]) for m in metrics_all}
             metric_ok = True
             for m in inst.get("causal_metrics", []):
                 name = 'memory_related_error_rate' if m['name'] == 'memory_induced_error_rate' else m['name']
@@ -340,7 +342,7 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
                     metric_ok = False
                     errors.append(f"instance {iid} causal metric {m['name']}: stored={m['value']} recomputed={rec}")
             stored_dims = inst.get("dimension_scores") or {}
-            recomputed_dims = instance_dimension_scores(list(stored_dims), full_runs, metrics)
+            recomputed_dims = instance_dimension_scores(list(stored_dims), full_runs, metrics_expected)
             dims_ok = True
             for d, stored in stored_dims.items():
                 rec = recomputed_dims.get(d)
@@ -407,13 +409,19 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
         errors.append(f"MIB final score: stored={stored_final} recomputed={recomputed_final}")
 
     policy = report.get('evaluation_policy')
-    if report.get('report_version') in {'0.3.0', '0.4.0', '0.5.0', '0.6.0'} and policy is None:
+    if report.get('report_version') in {'0.3.0', '0.4.0', '0.5.0', '0.6.0', '0.7.0'} and policy is None:
         errors.append('evaluation_policy: required for this report version')
     if policy is not None:
         from .aggregation import score_aggregates
         from .scoring import counterfactual_evidence, counterfactual_counts, retention_block
         profile, templates = policy['profile'], policy['templates']
-        if current_pack or policy.get('runner_source_digest'):
+        if report.get('report_version') == '0.7.0':
+            from .util import measurement_kernel_digest
+            check('measurement_kernel_digest', policy.get('measurement_kernel_digest'), measurement_kernel_digest())
+            rsd = policy.get('runner_source_digest')
+            if not (isinstance(rsd, str) and len(rsd) == 71 and rsd.startswith('sha256:') and all(c in '0123456789abcdef' for c in rsd[7:])):
+                errors.append('runner_source_digest: missing or malformed package provenance digest')
+        elif report.get('report_version') == '0.6.0' or policy.get('runner_source_digest'):
             from .util import runner_source_digest
             check('runner_source_digest', policy.get('runner_source_digest'), runner_source_digest())
         check('benchmark.profile', report['benchmark']['profile'], {k: profile[k] for k in ['id', 'version']})
@@ -423,7 +431,15 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
         check('templates', strip_ci(template_rows), rebuilt['templates'])
         check('dimensions', strip_ci(dimension_rows), rebuilt['dimensions'])
         check('causal_metrics', strip_ci(report.get('causal_metrics', [])), rebuilt['causal_metrics'])
-        check('retention', report.get('retention', []), retention_block(instance_rows, profile.get('canonical_rung')))
+        check(
+            'retention',
+            report.get('retention', []),
+            retention_block(
+                instance_rows,
+                profile.get('canonical_rung'),
+                include_scale_invariant=(report.get('report_version') == '0.7.0'),
+            ),
+        )
         from .dependence import assess_dependence, joint_evidence
         dependence = assess_dependence(instance_rows, rebuilt['causal_metrics'], profile)
         check('memory_dependence', report.get('memory_dependence'), dependence)
@@ -464,7 +480,7 @@ def _verify_score(report: dict[str, Any], tolerance: float) -> dict[str, Any]:
                 if not valid and any(not n.startswith('runner invalid:') for n in notes):
                     errors.append(f'causal pairing: {notes}')
                 check('dependence_evidence', inst.get('dependence_evidence', []), counterfactual_evidence(rr))
-                if report.get('report_version') in {'0.5.0', '0.6.0'}:
+                if report.get('report_version') in {'0.5.0', '0.6.0', '0.7.0'}:
                     check('joint_dependence_evidence', inst.get('joint_dependence_evidence'), joint_evidence(rr))
                     if any('counterfactual_plan' not in r.get('validity', {}) for r in rr):
                         errors.append('missing frozen counterfactual plan')

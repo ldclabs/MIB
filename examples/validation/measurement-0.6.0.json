@@ -1,0 +1,393 @@
+{
+  "implementation": "0.16.0",
+  "measurement_revision": "0.6.0",
+  "measurement_kernel_digest": "sha256:ad70cdb21bf7239f47f25b417e19038eefe36ac49d4f5da30c0184bd03287f73",
+  "runner_source_digest": "sha256:7e837751d85320aa1e518c60f5c98651aa4c9e40f910bf725160de229c2610d9",
+  "empirical": false,
+  "release_eligible": false,
+  "results": [
+    {
+      "profile": "MIB-Core-0.2-Dev",
+      "fixture": "StructuredMemoryAgent",
+      "score": 100.0,
+      "coverage": 1.0,
+      "dependence_eligible": true,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 1.0,
+      "dimensions": {
+        "retention_retrieval": 100.0,
+        "temporal_memory": 100.0,
+        "epistemic_memory": 100.0,
+        "procedural_memory": 100.0,
+        "prospective_self_memory": 100.0,
+        "selective_forgetting": 100.0
+      },
+      "instances": 105,
+      "runs": 377,
+      "verified": true,
+      "report_file": "MIB-Core-0.2-Dev-StructuredMemoryAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.2-Dev",
+      "fixture": "PrefixMemory",
+      "score": 63.720000000000006,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.611111111111111,
+      "dimensions": {
+        "retention_retrieval": 60.0,
+        "temporal_memory": 33.333,
+        "epistemic_memory": 66.667,
+        "procedural_memory": 100.0,
+        "prospective_self_memory": 90.0,
+        "selective_forgetting": 16.0
+      },
+      "instances": 105,
+      "runs": 377,
+      "verified": true,
+      "report_file": "MIB-Core-0.2-Dev-PrefixMemory.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.2-Dev",
+      "fixture": "GrammarOnlyAgent",
+      "score": 0.0,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.0,
+      "dimensions": {
+        "retention_retrieval": 0.0,
+        "temporal_memory": 0.0,
+        "epistemic_memory": 0.0,
+        "procedural_memory": 0.0,
+        "prospective_self_memory": 0.0,
+        "selective_forgetting": 0.0
+      },
+      "instances": 105,
+      "runs": 342,
+      "verified": true,
+      "report_file": "MIB-Core-0.2-Dev-GrammarOnlyAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.2-Dev",
+      "fixture": "RecoverOnlyAgent",
+      "score": 0.0,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.0,
+      "dimensions": {
+        "retention_retrieval": 0.0,
+        "temporal_memory": 0.0,
+        "epistemic_memory": 0.0,
+        "procedural_memory": 0.0,
+        "prospective_self_memory": 0.0,
+        "selective_forgetting": 0.0
+      },
+      "instances": 105,
+      "runs": 342,
+      "verified": true,
+      "report_file": "MIB-Core-0.2-Dev-RecoverOnlyAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.2-Expanded-Dev",
+      "fixture": "StructuredMemoryAgent",
+      "score": 100.0,
+      "coverage": 1.0,
+      "dependence_eligible": true,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 1.0,
+      "dimensions": {
+        "retention_retrieval": 100.0,
+        "temporal_memory": 100.0,
+        "epistemic_memory": 100.0,
+        "procedural_memory": 100.0,
+        "prospective_self_memory": 100.0,
+        "selective_forgetting": 100.0
+      },
+      "instances": 210,
+      "runs": 742,
+      "verified": true,
+      "report_file": "MIB-Core-0.2-Expanded-Dev-StructuredMemoryAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.2-Expanded-Dev",
+      "fixture": "GrammarOnlyAgent",
+      "score": 0.0,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.0,
+      "dimensions": {
+        "retention_retrieval": 0.0,
+        "temporal_memory": 0.0,
+        "epistemic_memory": 0.0,
+        "procedural_memory": 0.0,
+        "prospective_self_memory": 0.0,
+        "selective_forgetting": 0.0
+      },
+      "instances": 210,
+      "runs": 672,
+      "verified": true,
+      "report_file": "MIB-Core-0.2-Expanded-Dev-GrammarOnlyAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.2-Expanded-Dev",
+      "fixture": "RecoverOnlyAgent",
+      "score": 0.0,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.0,
+      "dimensions": {
+        "retention_retrieval": 0.0,
+        "temporal_memory": 0.0,
+        "epistemic_memory": 0.0,
+        "procedural_memory": 0.0,
+        "prospective_self_memory": 0.0,
+        "selective_forgetting": 0.0
+      },
+      "instances": 210,
+      "runs": 672,
+      "verified": true,
+      "report_file": "MIB-Core-0.2-Expanded-Dev-RecoverOnlyAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.2-Session-Dev",
+      "fixture": "StructuredMemoryAgent",
+      "score": 100.0,
+      "coverage": 1.0,
+      "dependence_eligible": true,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 1.0,
+      "dimensions": {
+        "retention_retrieval": 100.0,
+        "temporal_memory": 100.0,
+        "epistemic_memory": 100.0,
+        "procedural_memory": 100.0,
+        "prospective_self_memory": 100.0,
+        "selective_forgetting": 100.0
+      },
+      "instances": 210,
+      "runs": 742,
+      "verified": true,
+      "report_file": "MIB-Core-0.2-Session-Dev-StructuredMemoryAgent.report.json"
+    },
+    {
+      "profile": "MIB-Mechanism-Challenges-0.1-Dev",
+      "fixture": "StructuredMemoryAgent",
+      "score": 100.0,
+      "coverage": 1.0,
+      "dependence_eligible": true,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 1.0,
+      "dimensions": {
+        "procedural_memory": 100.0,
+        "prospective_self_memory": 100.0
+      },
+      "instances": 10,
+      "runs": 60,
+      "verified": true,
+      "report_file": "MIB-Mechanism-Challenges-0.1-Dev-StructuredMemoryAgent.report.json"
+    },
+    {
+      "profile": "MIB-Mechanism-Challenges-0.1-Dev",
+      "fixture": "RecoverOnlyAgent",
+      "score": 0.0,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.0,
+      "dimensions": {
+        "procedural_memory": 0.0,
+        "prospective_self_memory": 0.0
+      },
+      "instances": 10,
+      "runs": 50,
+      "verified": true,
+      "report_file": "MIB-Mechanism-Challenges-0.1-Dev-RecoverOnlyAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.3-NextGen-Dev",
+      "fixture": "StructuredMemoryAgent",
+      "score": 100.0,
+      "coverage": 1.0,
+      "dependence_eligible": true,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 1.0,
+      "dimensions": {
+        "retention_retrieval": 100.0,
+        "temporal_memory": 100.0,
+        "epistemic_memory": 100.0,
+        "procedural_memory": 100.0,
+        "prospective_self_memory": 100.0,
+        "selective_forgetting": 100.0
+      },
+      "instances": 105,
+      "runs": 382,
+      "verified": true,
+      "report_file": "MIB-Core-0.3-NextGen-Dev-StructuredMemoryAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.3-NextGen-Dev",
+      "fixture": "GrammarOnlyAgent",
+      "score": 0.0,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.0,
+      "dimensions": {
+        "retention_retrieval": 0.0,
+        "temporal_memory": 0.0,
+        "epistemic_memory": 0.0,
+        "procedural_memory": 0.0,
+        "prospective_self_memory": 0.0,
+        "selective_forgetting": 0.0
+      },
+      "instances": 105,
+      "runs": 347,
+      "verified": true,
+      "report_file": "MIB-Core-0.3-NextGen-Dev-GrammarOnlyAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.3-NextGen-Dev",
+      "fixture": "RecoverOnlyAgent",
+      "score": 0.0,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.0,
+      "dimensions": {
+        "retention_retrieval": 0.0,
+        "temporal_memory": 0.0,
+        "epistemic_memory": 0.0,
+        "procedural_memory": 0.0,
+        "prospective_self_memory": 0.0,
+        "selective_forgetting": 0.0
+      },
+      "instances": 105,
+      "runs": 347,
+      "verified": true,
+      "report_file": "MIB-Core-0.3-NextGen-Dev-RecoverOnlyAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.3-Session-Budgeted-Dev",
+      "fixture": "StructuredMemoryAgent",
+      "score": 100.0,
+      "coverage": 1.0,
+      "dependence_eligible": true,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.8666666666666667,
+      "dimensions": {
+        "retention_retrieval": 100.0,
+        "temporal_memory": 100.0,
+        "epistemic_memory": 100.0,
+        "procedural_memory": 100.0,
+        "prospective_self_memory": 100.0,
+        "selective_forgetting": 100.0
+      },
+      "instances": 105,
+      "runs": 382,
+      "verified": true,
+      "report_file": "MIB-Core-0.3-Session-Budgeted-Dev-StructuredMemoryAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.3-Session-Budgeted-Dev",
+      "fixture": "GrammarOnlyAgent",
+      "score": 0.0,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.0,
+      "dimensions": {
+        "retention_retrieval": 0.0,
+        "temporal_memory": 0.0,
+        "epistemic_memory": 0.0,
+        "procedural_memory": 0.0,
+        "prospective_self_memory": 0.0,
+        "selective_forgetting": 0.0
+      },
+      "instances": 105,
+      "runs": 347,
+      "verified": true,
+      "report_file": "MIB-Core-0.3-Session-Budgeted-Dev-GrammarOnlyAgent.report.json"
+    },
+    {
+      "profile": "MIB-Core-0.3-Session-Budgeted-Dev",
+      "fixture": "RecoverOnlyAgent",
+      "score": 0.0,
+      "coverage": 1.0,
+      "dependence_eligible": false,
+      "dependence_metric": "content_following_effect",
+      "dependence_value": 0.0,
+      "dimensions": {
+        "retention_retrieval": 0.0,
+        "temporal_memory": 0.0,
+        "epistemic_memory": 0.0,
+        "procedural_memory": 0.0,
+        "prospective_self_memory": 0.0,
+        "selective_forgetting": 0.0
+      },
+      "instances": 105,
+      "runs": 347,
+      "verified": true,
+      "report_file": "MIB-Core-0.3-Session-Budgeted-Dev-RecoverOnlyAgent.report.json"
+    }
+  ],
+  "pilot_estimate": {
+    "template_count": 7,
+    "instance_seeds": 5,
+    "repetitions": 1,
+    "minimum_condition_runs": 482,
+    "additional_causal_full_runs": 0,
+    "full_baseline_condition_runs": 140,
+    "additional_causal_ablation_runs": 272,
+    "additional_diagnostic_runs": 70,
+    "minimum_model_turns": 2257,
+    "memory_pressure": {
+      "regime": "budgeted",
+      "unit": "rendered visible observation characters / final memory character budget (lower bound)",
+      "history_chars": {
+        "min": 13864,
+        "median": 14617,
+        "max": 15389
+      },
+      "record_chars_median": 138,
+      "minimum_median_ratio": 4.0,
+      "arms": {
+        "B1": {
+          "min_ratio": 3.9611428571428573,
+          "median_ratio": 4.176285714285714,
+          "max_ratio": 4.396857142857143,
+          "binding_share": 1.0,
+          "selection_records": null,
+          "budget_binds": true,
+          "limit_chars": 3500,
+          "selection_capacity_chars": 14617
+        },
+        "B2": {
+          "min_ratio": 3.9611428571428573,
+          "median_ratio": 4.176285714285714,
+          "max_ratio": 4.396857142857143,
+          "binding_share": 1.0,
+          "selection_records": 30,
+          "budget_binds": true,
+          "limit_chars": 3500,
+          "selection_capacity_chars": 4140
+        },
+        "B3": {
+          "min_ratio": 3.9611428571428573,
+          "median_ratio": 4.176285714285714,
+          "max_ratio": 4.396857142857143,
+          "binding_share": 1.0,
+          "selection_records": 32,
+          "budget_binds": true,
+          "limit_chars": 3500,
+          "selection_capacity_chars": 4416
+        }
+      }
+    },
+    "note": "Includes scheduled baseline, additional reference and causal runs. Tool-loop continuations, injected reference decisions, retries, preflight and optional transfer cells can add calls."
+  }
+}

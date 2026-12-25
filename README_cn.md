@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=README.md sha256=fd74933a92d1943416e8d3c8367100352fcdca36f532fd1506fac5f11f900d75 -->
+<!-- mib-doc-sync: source=README.md sha256=3577e22bb96d878dfbc6c615967f20c5ab53f85eb082836754cec042dfdc61a9 -->
 # MIB —— 记忆智能基准（Memory Intelligence Benchmark）
 
 [ [English](README.md) | 简体中文 ]
@@ -107,7 +107,7 @@ MIB 评测的不是一个孤立的检索器模块。
 
 ## MIB 评测维度
 
-MIB-Core 在 measurement revision 0.5（场景格式 v0.2，实现版本 v0.15.1）中评测六个核心能力维度：
+MIB-Core 在度量修订版 0.6.0（场景格式 v0.2，实现版本 v0.16.0）中评测六个核心能力维度：
 
 | 能力维度 | 评测核心问题 |
 | --- | --- |
@@ -267,6 +267,11 @@ MIB 还会深度评测智能体能否从实际行动交互中吸取经验教训�
 | `MIB-Core-0.2-Session-Dev` | 14 | 显式会话边界协议 |
 | `MIB-Core-0.2-Load-Dev` | 14 | 交织回忆程序中包含 64 个有益事实 |
 | `MIB-Core-0.2-Calibration-Dev` | 14 | 全阶梯档位固定模型校准 |
+| `MIB-Core-0.2-Pilot-Dev` | 7 | 单档位（100 事件）有界预算同模型先导实验 |
+| `MIB-Core-0.2-Horizon-Dev` | 7 | 超长可见历史（100 / 2,000 / 10,000 事件），仅头条指标 |
+| `MIB-Core-0.2-Frozen-Candidate` | 7 | 12 种子 MIB-M 冻结候选（0 / 100 / 1000 事件，规范档位 2），分层置换门控 |
+| `MIB-Core-0.3-NextGen-Dev` | 7 | 度量 0.6.0 下一代认知机制：症状反馈因果状态机、虚拟时钟/合取前瞻记忆、分层认识论校准 |
+| `MIB-Core-0.3-Session-Budgeted-Dev` | 7 | 强制 `persisted_state` 会话隔离并实施 `max_persisted_bytes` / `max_persisted_tokens` 存储预算硬约束 |
 
 `interference_tokens` 作为遗留字段名保留，代表**按空格分隔的词数（whitespace words）**，而非分词器 tokens。不能由此推断出上下文溢出结论。Runner 遥测数据测量序列化字节数与挂钟耗时；模型遥测则单独记录模型提供方给出的 token 消耗。
 
@@ -454,9 +459,16 @@ B3 —— 启发式显著性检索基线（Heuristic Salience Retrieval）
 
 ## 当前开发进展
 
-MIB 采用场景格式 v0.2、度量修订版本 **0.5.0** 与实现版本 **0.14.3**。
+MIB 采用场景格式 v0.2、度量修订版本 **0.6.0**、题库报告 **0.7.0**、记忆后端报告 **0.3.0** 与实现版本 **0.16.0**（同时对历史 `0.1.0`–`0.6.0` 题库报告、`0.1.0`–`0.2.1` 后端报告及 `0.1.0`–`0.2.0` 同模型校准报告保持 100% 向后可验）。
 
-0.14.3 按实际生成的探针检查 Agent 能力，复核题库报告中的执行次数与会话证据，并将额外参考组和因果对照计入同模型预算。单场景命令也会执行用户指定的提交。详见[审查与验证记录](docs/cn/harness/MIB-v0.5-Review-Resolution.md)。
+实现版本 **0.16.0** 完成了协议统一、度量内核与下一代认知机制的全面升级：
+
+- **统一 v0.2 双端协议与 SDK 对齐：** 同步演进 `mib-agent/0.2` 与 `mib-memory-backend/0.2` 并提供机器可读传输层 Schema（`schemas/wire/*.schema.json`）；统一 `persisted_state` 能力预检与 `export_state`/`restore`；新增无端口依赖的 `StdioMemoryBackend` JSONL 传输与 `AO` 产物内省（`artifact_introspection`）；对齐 Python 与零依赖 TypeScript SDK 的按 `run_id` 串行锁、防 TTL 误驱逐、`(operation, request_id)` 幂等缓存以及 `o200k_base@mib-ref-v1` 分词预算裁剪；
+- **内核级哈希解耦与统一多臂 Track A 引擎：** 将 `measurement_kernel_digest` 与外围 CLI/服务/SDK 维护解耦；对 `SameModelAgent` 多跳记忆工具实施**单次决策 `1.0x` 累计唯一记忆预算**硬封顶；在 `same_model_calibration` 中支持 `persisted_state` 会话隔离；将 `backend_benchmark`（`0.3.0`）升级为支持 `B0..B3` 多臂拉丁方旋转、记忆压力预检、`retry_rate_balanced` 审计、配对基线增益对比及可选 `AO` 形成效率诊断的统一 Track A 引擎；
+- **下一代认知机制（`v2` 程序集）：** 修复 `discourse.py` 跨交织干扰悬空代词漏洞；对齐 `MIB-Core-0.2-Frozen-Candidate` 至 `[0, 100, 1000]`（`canonical_rung: 2`）；引入高熵抗去重中性干扰项；新增零答案泄露的**症状反馈因果状态机**（`mib.causal_pipeline.v2`：`mib.causal_workflow.v2`、`mib.causal_transfer.v2`）、**虚拟时钟截止期与多事件合取前瞻记忆**（`mib.prospective_temporal.v2`）以及**跨会话持久化存储预算硬约束**（`max_persisted_bytes` / `max_persisted_tokens`：`mib.budgeted_retention.v2`）；
+- **分层认识论校准与对数尺度不变留存率：** 在严守固定分母的前提下支持 `rubric_mode: "layered"`（`eval-structured-value`），独立报告解耦后的 `value_accuracy`、`epistemic_status_accuracy`、`epistemic_calibration_brier` 与 10 分箱 `expected_calibration_error`（ECE），并在留存曲线中新增对数尺度不变的 `log_retention_auc` 与 `relative_retention_ratio`。
+
+此前 0.14.3 / 0.15.x 的工程特性完整保留：按实际生成的探针检查 Agent 能力，复核题库报告中的执行次数与会话证据，并将额外参考组和因果对照计入同模型预算。单场景命令也会执行用户指定的提交。详见[审查与验证记录](docs/cn/harness/MIB-v0.5-Review-Resolution.md)。
 
 Pack 报告 **0.6.0** 增加内容跟随证据、条件计分记录以及干预调度策略；报告 0.5.0 增加了显式生命周期成功门禁与可重验失败证据。评测方控制的 HTTP memory backend 接缝已支持固定业务模型的 B0/candidate 对照；集成 Bot 仍属于 Track B。未测成本保留未知，不能按 0 汇总。协议、可运行命令、公平性与实证边界见[运行时 backend 文档](docs/harness/MIB-Memory-Backend.md)。
 

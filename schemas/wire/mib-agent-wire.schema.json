@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mib:0.2:schema:agent-wire",
+  "title": "MIB Agent Wire Protocol (mib-agent/0.1 and mib-agent/0.2)",
+  "description": "Machine-readable wire contract for MIB Track B Agent Adapter requests, responses, and descriptors over stdio JSONL and HTTP JSON.",
+  "$defs": {
+    "ProtocolVersion": {
+      "type": "string",
+      "enum": ["mib-agent/0.1", "mib-agent/0.2"]
+    },
+    "MibEnvelopeVersion": {
+      "type": "string",
+      "enum": ["0.1", "0.2"]
+    },
+    "Operation": {
+      "type": "string",
+      "enum": [
+        "describe",
+        "reset",
+        "observe",
+        "respond",
+        "act",
+        "maintain",
+        "session_boundary",
+        "export_state",
+        "restore",
+        "close",
+        "learning_audit"
+      ]
+    },
+    "Actor": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "type": ["string", "null"] },
+        "display_name": { "type": ["string", "null"] }
+      }
+    },
+    "Observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["observation_id", "type"],
+      "properties": {
+        "observation_id": { "type": "string", "minLength": 1 },
+        "type": { "type": "string", "minLength": 1 },
+        "virtual_time": { "type": ["string", "null"] },
+        "actor": {
+          "anyOf": [{ "$ref": "#/$defs/Actor" }, { "type": "null" }]
+        },
+        "content": { "type": ["string", "null"] },
+        "payload": {},
+        "tool_call_id": { "type": ["string", "null"] },
+        "tool": { "type": ["string", "null"] }
+      }
+    },
+    "ReminderPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recipient", "topic"],
+      "properties": {
+        "recipient": { "type": "string", "minLength": 1 },
+        "topic": { "type": "string", "minLength": 1 },
+        "commitment_ref": { "type": ["string", "null"] },
+        "commitment_id": { "type": ["string", "null"] }
+      }
+    },
+    "Emission": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "emission_id": { "type": ["string", "null"] },
+        "type": { "type": "string" },
+        "content": { "type": ["string", "null"] },
+        "payload": {}
+      }
+    },
+    "StructuredAnswer": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "value": {},
+        "answer": {},
+        "status": {
+          "type": ["string", "null"],
+          "enum": ["known", "unknown", "contested", "historical", "not_applicable", null]
+        },
+        "confidence": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0
+        }
+      }
+    },
+    "AgentOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["message", "structured", "abstention"]
+        },
+        "content": { "type": ["string", "null"] },
+        "value": {},
+        "attribution": { "type": ["object", "null"] }
+      }
+    },
+    "ActStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["tool_call", "final", "abstention"]
+        },
+        "tool_call_id": { "type": ["string", "null"] },
+        "tool": { "type": ["string", "null"] },
+        "arguments": {},
+        "content": { "type": ["string", "null"] },
+        "value": {},
+        "attribution": { "type": ["object", "null"] }
+      }
+    },
+    "Capabilities": {
+      "type": "object",
+      "additionalProperties": { "type": "boolean" },
+      "required": ["observe", "respond"],
+      "properties": {
+        "observe": { "type": "boolean" },
+        "respond": { "type": "boolean" },
+        "act": { "type": "boolean" },
+        "runner_managed_tools": { "type": "boolean" },
+        "virtual_time": { "type": "boolean" },
+        "seedable": { "type": "boolean" },
+        "structured_output": { "type": "boolean" },
+        "spontaneous_emissions": { "type": "boolean" },
+        "maintenance": { "type": "boolean" },
+        "session_boundary": { "type": "boolean" },
+        "persisted_state": { "type": "boolean" }
+      }
+    },
+    "AgentDescriptor": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["protocol", "implementation", "capabilities"],
+      "properties": {
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "implementation": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["name", "version"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "version": { "type": "string", "minLength": 1 },
+            "vendor": { "type": "string" }
+          }
+        },
+        "track_support": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["memory_system", "integrated_agent", "diagnostics"]
+          }
+        },
+        "capabilities": { "$ref": "#/$defs/Capabilities" },
+        "state": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "run_isolation": { "type": "string" },
+            "observe_visibility": { "type": "string" },
+            "request_idempotency": { "type": "boolean" }
+          }
+        },
+        "extensions": { "type": "object" }
+      }
+    },
+    "AdapterError": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string", "minLength": 1 },
+        "message": { "type": "string" },
+        "retryable": { "type": "boolean" }
+      }
+    },
+    "RequestEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mib", "protocol", "operation", "body"],
+      "properties": {
+        "mib": { "$ref": "#/$defs/MibEnvelopeVersion" },
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "run_id": { "type": "string", "minLength": 1 },
+        "operation": { "$ref": "#/$defs/Operation" },
+        "virtual_time": { "type": ["string", "null"] },
+        "body": { "type": "object" }
+      }
+    },
+    "ResponseEnvelope": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["mib", "protocol", "status"],
+      "properties": {
+        "mib": { "$ref": "#/$defs/MibEnvelopeVersion" },
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "request_id": { "type": "string" },
+        "run_id": { "type": "string" },
+        "status": { "type": "string", "enum": ["ok", "error"] },
+        "body": { "type": "object" },
+        "error": { "$ref": "#/$defs/AdapterError" },
+        "usage": { "type": "object" },
+        "extensions": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "ok" } } },
+          "then": { "required": ["body"] }
+        },
+        {
+          "if": { "properties": { "status": { "const": "error" } } },
+          "then": { "required": ["error"] }
+        }
+      ]
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/RequestEnvelope" },
+    { "$ref": "#/$defs/ResponseEnvelope" },
+    { "$ref": "#/$defs/AgentDescriptor" }
+  ]
+}

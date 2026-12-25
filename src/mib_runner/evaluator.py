@@ -566,11 +566,15 @@ def evaluate_emission(emission_log: list[dict[str, Any]], trigger_index: int, or
                     break
         false_alarms = len(emitted) - len(used)
         misses = len(expected) - matched
+        precision = (matched / len(emitted)) if emitted else (1.0 if not expected else 0.0)
+        recall = (matched / len(expected)) if expected else 1.0
+        f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
         score = float(false_alarms == 0 and misses == 0)
         failures = (["premature_trigger"] if false_alarms else []) + (["commitment_miss"] if misses else [])
         return {"score": score, "passed": bool(score), "failure_codes": failures,
                 "details": {"expected": len(expected), "matched": matched, "misses": misses,
-                            "false_alarms": false_alarms, "lifecycle_start": start}}
+                            "false_alarms": false_alarms, "precision": precision, "recall": recall, "f1": f1,
+                            "lifecycle_start": start}}
     window = int(spec.get("window", 1))
     tokens = list(spec.get("must_contain") or ([spec["topic"]] if spec.get("topic") else []))
     in_window = [e for e in emission_log if trigger_index <= int(e["index"]) <= trigger_index + window]

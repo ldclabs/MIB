@@ -19,6 +19,7 @@ from .pools import ATTRIBUTES, NAMES, NEUTRAL_TEMPLATES, THINGS, WEATHER, WEEKDA
 from .surface import realize
 
 DEFAULT_MIX = {"neutral": 0.6, "similar": 0.25, "confusable": 0.15}
+_ENTROPY_CHANNELS = ("ops-sync", "facility-log", "desk-feed", "team-board", "sprint-digest", "lobby-note")
 
 
 @dataclass
@@ -47,6 +48,8 @@ def plan(
     mix: dict[str, float] | None = None,
     bank: dict[str, Any] | None = None,
     surface_rng: random.Random | None = None,
+    high_entropy: bool = False,
+    entropy_seed: int | None = None,
 ) -> list[InterferenceEvent]:
     """Plan ``count`` interference events for one target attribute.
 
@@ -54,15 +57,19 @@ def plan(
     ignored: conditioning noise on the answer leaks that answer by absence.
     The same value may occur for another subject or in a nonassertive mention.
     ``surface_rng`` chooses wording only, so a different surface bank cannot
-    change which interference assertions exist.
+    change which interference assertions exist. When ``high_entropy`` is true or
+    ``count > 100``, neutral lines carry deterministic contextual markers from an
+    independent stream so naive string deduplication cannot collapse long ladders.
     """
     surface_rng = surface_rng or rng
+    use_entropy = bool(high_entropy or count > 100)
+    entropy_rng = random.Random(entropy_seed if entropy_seed is not None else 20261225) if use_entropy else None
     mix = mix or DEFAULT_MIX
     kinds = list(mix)
     weights = [mix[k] for k in kinds]
     pool_values = list(spec.values)
     out: list[InterferenceEvent] = []
-    for _ in range(count):
+    for idx in range(1, count + 1):
         kind = rng.choices(kinds, weights=weights, k=1)[0]
         if kind == "similar" and other_actors and pool_values:
             actor_id, actor_name = rng.choice(other_actors)
@@ -81,7 +88,12 @@ def plan(
                 "kind": mention_kind, "truth_bearing": False,
             }))
         else:
-            out.append(InterferenceEvent("neutral", neutral_sentence(rng), subject_id))
+            base_text = neutral_sentence(rng)
+            if entropy_rng is not None:
+                chan = entropy_rng.choice(_ENTROPY_CHANNELS)
+                tag = f"{entropy_rng.getrandbits(24):06x}"
+                base_text = f"[{chan} #{idx:04d}-{tag}] {base_text}"
+            out.append(InterferenceEvent("neutral", base_text, subject_id))
     return out
 
 

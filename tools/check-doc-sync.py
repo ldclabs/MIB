@@ -63,8 +63,26 @@ def stamp_headers(root: Path = ROOT) -> int:
     return 0
 
 
+def _live_versions(root: Path) -> tuple[str, str]:
+    init_text = (root / "src" / "mib_runner" / "__init__.py").read_text(encoding="utf-8")
+    ver_m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
+    rev_m = re.search(r'^MEASUREMENT_REVISION\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
+    if not ver_m or not rev_m:
+        raise RuntimeError("cannot parse __version__ / MEASUREMENT_REVISION from src/mib_runner/__init__.py")
+    return ver_m.group(1), rev_m.group(1)
+
+
 def check_sync(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
+    impl_ver, meas_rev = _live_versions(root)
+    for rel_doc in ("README.md", "README_cn.md", "docs/MIB-Specification.md", "docs/cn/MIB-Specification.md"):
+        doc_path = root / rel_doc
+        if doc_path.exists():
+            txt = doc_path.read_text(encoding="utf-8")
+            if impl_ver not in txt:
+                errors.append(f"{rel_doc}: does not mention current implementation version {impl_ver}")
+            if meas_rev not in txt:
+                errors.append(f"{rel_doc}: does not mention current measurement revision {meas_rev}")
     for en_path, cn_path in canonical_pairs(root):
         rel_en = en_path.relative_to(root).as_posix()
         rel_cn = cn_path.relative_to(root).as_posix()

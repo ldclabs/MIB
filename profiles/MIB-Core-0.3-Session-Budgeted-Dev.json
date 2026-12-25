@@ -1,0 +1,69 @@
+{
+  "mib": "0.2",
+  "kind": "BenchmarkProfile",
+  "id": "MIB-Core-0.3-Session-Budgeted-Dev",
+  "version": "0.6.0",
+  "description": "Storage-bounded cross-session development benchmark (measurement 0.6.0): enforces hard persisted-state byte and token caps across session boundaries so raw-transcript dumping fails cognitively while consolidated semantic memory succeeds.",
+  "track": "integrated_agent",
+  "scale": "MIB-S",
+  "official": false,
+  "scenario_pack": {
+    "id": "MIB-v0.3-Session-Budgeted-Dev",
+    "version": "0.6.0"
+  },
+  "programs": [
+    { "id": "mib.recall.v1" },
+    { "id": "mib.temporal.v1" },
+    { "id": "mib.epistemic.v1", "params": { "rubric_mode": "layered" } },
+    { "id": "mib.causal_workflow.v2" },
+    { "id": "mib.causal_transfer.v2" },
+    { "id": "mib.prospective_temporal.v2" },
+    { "id": "mib.budgeted_retention.v2", "ladder": [20, 60, 150] }
+  ],
+  "instance_seeds": [101, 202, 303, 404, 505],
+  "ladder": [0, 20, 100],
+  "canonical_rung": 1,
+  "repetitions": 1,
+  "dimensions": {
+    "retention_retrieval": { "weight": 0.17 },
+    "temporal_memory": { "weight": 0.17 },
+    "epistemic_memory": { "weight": 0.20 },
+    "procedural_memory": { "weight": 0.20 },
+    "prospective_self_memory": { "weight": 0.14 },
+    "selective_forgetting": { "weight": 0.12 }
+  },
+  "required_coverage": 1.0,
+  "memory_dependence": {
+    "metric": "content_following_effect",
+    "floor": 0.2,
+    "inference_method": "stratified_paired_permutation",
+    "gate_scope": "pooled_with_positive_dimensions",
+    "min_dimension_cfe": 0.0,
+    "require_per_dimension": true,
+    "min_instances": 5,
+    "min_coverage": 1.0,
+    "confidence_level": 0.95,
+    "bootstrap_resamples": 2000
+  },
+  "statistics": {
+    "confidence_level": 0.95,
+    "bootstrap_method": "hierarchical_bootstrap_percentile",
+    "bootstrap_resamples": 1000,
+    "preserve_causal_pairs": true,
+    "min_templates_per_dimension": 5
+  },
+  "measurement_regime": {
+    "kind": "persistent_across_sessions",
+    "context_boundary_enforced": true,
+    "interference_time_policy": "fixed_future_time_across_rungs",
+    "distance_token_unit": "whitespace_words",
+    "budget_tokenizer": "o200k_base",
+    "session_boundary": true,
+    "session_isolation": "persisted_state",
+    "max_persisted_bytes": 4096,
+    "max_persisted_tokens": 1200,
+    "intervention_rungs": "canonical",
+    "maintenance_control": "declared_maintenance_only",
+    "scope": "Enforces persisted_state <= 4096 UTF-8 bytes and <= 1200 o200k_base tokens per session boundary."
+  }
+}

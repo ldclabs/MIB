@@ -1,15 +1,19 @@
-"""Track A runtime memory seam (mib-memory-backend/0.1 and 0.2).
+"""Track A runtime memory seam (mib-memory-backend/0.1 and 0.2 over HTTP and sandboxed stdio).
 
 The evaluator owns the business model, prompt, tools and action loop. A backend
 only stores lived observations, returns memory context, optionally provides
 active cognitive signals (attention candidates, graph expansion, persisted
-state snapshots), and manages its lifecycle.
+state snapshots, and AO artifact introspection), and manages its lifecycle.
 """
 from __future__ import annotations
 
+import collections
 import copy
 import json
 import os
+import select
+import threading
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -17,13 +21,16 @@ from dataclasses import asdict
 from typing import Any, Protocol
 
 from .adapter_contract import AdapterLifecycleError, digest, require_accepted
+from .sandbox import SandboxPolicy, SandboxProcess, spawn_sandboxed_stdio
 from .tokenizer import DEFAULT_TOKENIZER, count_tokens
 from .transports import (
     AgentTransportError,
     MAX_HTTP_RESPONSE_BYTES,
+    MAX_RESPONSE_CHARS,
+    MAX_STDERR_TAIL_CHARS,
+    PROTOCOL_IDENTITY_FIELDS,
     _NoRedirectHandler,
     _check_response,
-    PROTOCOL_IDENTITY_FIELDS,
 )
 from .types import Observation
 
@@ -34,9 +41,30 @@ PREFIX = "/mib-memory/v0.1"
 PREFIX_V2 = "/mib-memory/v0.2"
 PREFIX_BY_PROTOCOL = {PROTOCOL: PREFIX, PROTOCOL_V2: PREFIX_V2}
 CAPABILITIES = ("observe", "retrieve", "maintenance", "session_boundary", "virtual_time", "run_isolation")
-OPTIONAL_V2_CAPABILITIES = frozenset({"attention", "expand", "persisted_state", "token_budget"})
+OPTIONAL_V2_CAPABILITIES = frozenset({
+    "attention",
+    "expand",
+    "persisted_state",
+    "token_budget",
+    "artifact_introspection",
+})
 V1_OPERATIONS = frozenset({"reset", "observe", "retrieve", "maintain", "session_boundary", "close"})
-V2_OPERATIONS = V1_OPERATIONS | frozenset({"attention", "expand", "export_state", "restore"})
+V2_OPERATIONS = V1_OPERATIONS | frozenset({
+    "attention",
+    "expand",
+    "export_state",
+    "restore",
+    "export_artifacts",
+    "inject_artifacts",
+})
+READ_ONLY_OPERATIONS = frozenset({
+    "describe",
+    "retrieve",
+    "attention",
+    "expand",
+    "export_state",
+    "export_artifacts",
+})
 
 
 class MemoryBackend(Protocol):
@@ -92,8 +120,29 @@ def validate_retrieval(
     return result
 
 
+def validate_artifacts(result: Any) -> dict[str, Any]:
+    if not isinstance(result, dict) or not isinstance(result.get("artifacts"), list):
+        raise AgentTransportError("export_artifacts requires an artifacts list")
+    ids = set()
+    for art in result["artifacts"]:
+        if (
+            not isinstance(art, dict)
+            or not isinstance(art.get("artifact_id"), str)
+            or not art["artifact_id"]
+            or not isinstance(art.get("artifact_type"), str)
+            or not art["artifact_type"]
+            or not isinstance(art.get("content"), str)
+        ):
+            raise AgentTransportError("memory artifact requires artifact_id, artifact_type, and string content")
+        if art["artifact_id"] in ids:
+            raise AgentTransportError("export_artifacts returned duplicate artifact_id")
+        ids.add(art["artifact_id"])
+    return result
+
+
 class NullMemoryBackend:
     """B0: current-task working state is owned by SameModelAgent; nothing persists."""
+
     def __init__(self, *, protocol_version: str = PROTOCOL, capabilities: dict[str, bool] | None = None):
         if protocol_version not in SUPPORTED_PROTOCOLS:
             raise ValueError(f"unsupported backend protocol_version: {protocol_version!r}")
@@ -105,7 +154,11 @@ class NullMemoryBackend:
     def describe(self):
         caps = dict.fromkeys(CAPABILITIES, True)
         if self.protocol_version == PROTOCOL_V2:
-            caps.update(dict.fromkeys(OPTIONAL_V2_CAPABILITIES, True) if self.capabilities is None else self.capabilities)
+            if self.capabilities is None:
+                caps.update(dict.fromkeys(OPTIONAL_V2_CAPABILITIES - {"artifact_introspection"}, True))
+                caps["artifact_introspection"] = False
+            else:
+                caps.update(self.capabilities)
         return {
             "protocol": self.protocol_version,
             "implementation": {"name": "MIB NullBackend", "version": "0.2.0" if self.protocol_version == PROTOCOL_V2 else "0.1.0"},
@@ -152,6 +205,13 @@ class NullMemoryBackend:
     def restore(self, *, state, virtual_time=None):
         return self._result("restore")
 
+    def export_artifacts(self, *, scope: str = "all", virtual_time=None):
+        return self._result("export_artifacts", artifacts=[])
+
+    def inject_artifacts(self, *, artifacts, virtual_time=None):
+        ids = [str(a.get("artifact_id") or f"injected-{i}") for i, a in enumerate(artifacts or [])]
+        return self._result("inject_artifacts", artifact_ids=ids)
+
     def maintain(self, *, budget, virtual_time):
         return self._result("maintain")
 
@@ -162,49 +222,17 @@ class NullMemoryBackend:
         return self._result("close")
 
 
-class HttpMemoryBackend:
-    """Bounded, correlated HTTP for mib-memory-backend/0.1 and 0.2.
+class _WireMemoryBackendCommon:
+    """Shared envelope validation, cost snapshot extraction, and v0.2 operation logic."""
 
-    Supports an optional ``in_memory_handler`` (a ``BaseHTTPRequestHandler``
-    subclass) for socket-free in-process testing in restricted sandboxes.
-    """
-    def __init__(
-        self,
-        base_url: str,
-        *,
-        timeout_seconds: float = 120.0,
-        api_key_env: str | None = None,
-        allow_remote_http: bool = False,
-        protocol_version: str = PROTOCOL,
-        in_memory_handler: Any = None,
-    ):
-        parsed = urllib.parse.urlparse(base_url)
-        local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
-        if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise ValueError("backend URL must be an HTTP(S) origin without credentials/query/fragment")
-        if not local and (not allow_remote_http or parsed.scheme != "https"):
-            raise ValueError("remote backend requires explicit allow_remote_http and HTTPS")
-        if timeout_seconds <= 0:
-            raise ValueError("backend timeout must be positive")
-        if protocol_version not in SUPPORTED_PROTOCOLS and protocol_version != "auto":
-            raise ValueError(f"unsupported protocol_version: {protocol_version!r}")
-        self.base_url = base_url.rstrip("/")
-        self.timeout_seconds = timeout_seconds
-        self.protocol_version = protocol_version
-        self._negotiated_protocol = PROTOCOL if protocol_version == "auto" else protocol_version
-        self.in_memory_handler = in_memory_handler
-        self.headers = {"Content-Type": "application/json"}
-        if api_key_env:
-            token = os.environ.get(api_key_env)
-            if not token:
-                raise ValueError(f"missing backend token environment variable {api_key_env}")
-            self.headers["Authorization"] = "Bearer " + token
-        self.opener = urllib.request.build_opener(_NoRedirectHandler)
-        self.run_id = None
-        self.operations: list[dict[str, Any]] = []
-        self.last_costs = None
-        self._descriptor = None
-        self._closed = False
+    protocol_version: str
+    _negotiated_protocol: str
+    run_id: str | None
+    operations: list[dict[str, Any]]
+    last_costs: dict[str, Any] | None
+    _descriptor: dict[str, Any] | None
+    _closed: bool
+    transport_retries: int
 
     def _active_protocol(self) -> str:
         return self._negotiated_protocol
@@ -212,33 +240,11 @@ class HttpMemoryBackend:
     def _active_prefix(self) -> str:
         return PREFIX_BY_PROTOCOL[self._active_protocol()]
 
-    def _send_http(self, *, path: str, method: str, data: bytes | None) -> bytes:
-        if self.in_memory_handler is not None:
-            from .server import invoke_http_handler
+    def _transport_exchange(self, *, operation: str, proto: str, request: dict[str, Any], describe: bool) -> bytes:
+        raise NotImplementedError
 
-            status, _, raw = invoke_http_handler(
-                self.in_memory_handler,
-                method=method,
-                path=path,
-                body=data or b"",
-                headers=self.headers,
-            )
-            if status >= 400:
-                raise AgentTransportError(f"HTTP {status}: {raw.decode('utf-8', 'replace')[:512]}")
-            return raw
-        req = urllib.request.Request(
-            self.base_url + path,
-            data=data,
-            headers=self.headers,
-            method=method,
-        )
-        with self.opener.open(req, timeout=self.timeout_seconds) as response:
-            raw = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
-        return raw
-
-    def _call(self, operation, *, body=None, virtual_time=None, describe=False, protocol_override: str | None = None):
+    def _call(self, operation: str, *, body=None, virtual_time=None, describe: bool = False, protocol_override: str | None = None):
         proto = protocol_override or self._active_protocol()
-        prefix = PREFIX_BY_PROTOCOL[proto]
         mib_ver = "0.2" if proto == PROTOCOL_V2 else "0.1"
         request = {
             "mib": mib_ver,
@@ -249,19 +255,29 @@ class HttpMemoryBackend:
             "virtual_time": virtual_time,
             "body": body or {},
         }
-        evidence = {
+        evidence: dict[str, Any] = {
             "operation": operation,
             "run_id": self.run_id,
             "request_id": request["request_id"],
             "request_digest": digest(request),
         }
-        data = None if describe else json.dumps(request, ensure_ascii=False).encode("utf-8")
+        max_retries = max(0, int(self.transport_retries)) if operation in READ_ONLY_OPERATIONS else 0
         try:
-            raw = self._send_http(path=prefix + "/" + operation, method="GET" if describe else "POST", data=data)
+            attempt = 0
+            while True:
+                try:
+                    raw = self._transport_exchange(operation=operation, proto=proto, request=request, describe=describe)
+                    break
+                except (AgentTransportError, OSError) as exc:
+                    attempt += 1
+                    if attempt > max_retries:
+                        raise
+                    evidence["transport_retries"] = attempt
+                    time.sleep(min(1.0, 0.1 * attempt))
+
             if len(raw) > MAX_HTTP_RESPONSE_BYTES:
                 raise AgentTransportError("memory backend response exceeded size bound")
-            envelope = json.loads(raw)
-            # Preserve cumulative accounting even when the operation itself fails.
+            envelope = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
             sources = [envelope.get("body"), envelope.get("extensions")]
             cost_source = next((source for source in sources if isinstance(source, dict) and "costs" in source), {})
             costs = cost_source.get("costs")
@@ -292,10 +308,10 @@ class HttpMemoryBackend:
                 if operation == "close":
                     if result.get("closed") is not True:
                         raise AgentTransportError("close must return closed=true")
-                elif operation not in {"retrieve", "expand", "attention", "export_state"}:
+                elif operation not in {"retrieve", "expand", "attention", "export_state", "export_artifacts"}:
                     require_accepted(operation, result)
             evidence.update(outcome="success", response_digest=digest(result), cost_scope=result.get("cost_scope"))
-            if operation in {"reset", "observe", "maintain", "session_boundary", "restore"}:
+            if operation in {"reset", "observe", "maintain", "session_boundary", "restore", "inject_artifacts"}:
                 evidence["accepted"] = result.get("accepted")
             if operation == "observe" and isinstance(result.get("attention_candidates"), list):
                 evidence["attention_candidates_count"] = len(result["attention_candidates"])
@@ -308,6 +324,9 @@ class HttpMemoryBackend:
                 if not isinstance(result.get("state"), str):
                     raise AgentTransportError("export_state must return string state")
                 evidence["state_bytes"] = len(result["state"].encode("utf-8"))
+            if operation == "export_artifacts":
+                validate_artifacts(result)
+                evidence["artifact_count"] = len(result["artifacts"])
             if operation == "close":
                 evidence["closed"] = result.get("closed")
             if operation in {"retrieve", "expand"}:
@@ -421,6 +440,18 @@ class HttpMemoryBackend:
             raise AdapterLifecycleError("restore state must be a string")
         return self._call("restore", body={"state": state}, virtual_time=virtual_time)
 
+    def export_artifacts(self, *, scope: str = "all", virtual_time=None):
+        if self._active_protocol() != PROTOCOL_V2:
+            raise AdapterLifecycleError("export_artifacts requires mib-memory-backend/0.2")
+        return self._call("export_artifacts", body={"scope": scope}, virtual_time=virtual_time)
+
+    def inject_artifacts(self, *, artifacts, virtual_time=None):
+        if self._active_protocol() != PROTOCOL_V2:
+            raise AdapterLifecycleError("inject_artifacts requires mib-memory-backend/0.2")
+        if not isinstance(artifacts, list):
+            raise AdapterLifecycleError("inject_artifacts requires a list of artifact objects")
+        return self._call("inject_artifacts", body={"artifacts": artifacts}, virtual_time=virtual_time)
+
     def maintain(self, *, budget, virtual_time):
         return self._call("maintain", body={"budget": budget}, virtual_time=virtual_time)
 
@@ -442,3 +473,168 @@ class HttpMemoryBackend:
             "costs": copy.deepcopy(self.last_costs),
             "accounting_complete": bool(self.last_costs and self.last_costs.get("accounting_complete")),
         }
+
+
+class HttpMemoryBackend(_WireMemoryBackendCommon):
+    """Bounded, correlated HTTP for mib-memory-backend/0.1 and 0.2."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout_seconds: float = 120.0,
+        api_key_env: str | None = None,
+        allow_remote_http: bool = False,
+        protocol_version: str = PROTOCOL,
+        in_memory_handler: Any = None,
+        transport_retries: int = 1,
+    ):
+        parsed = urllib.parse.urlparse(base_url)
+        local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+        if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("backend URL must be an HTTP(S) origin without credentials/query/fragment")
+        if not local and (not allow_remote_http or parsed.scheme != "https"):
+            raise ValueError("remote backend requires explicit allow_remote_http and HTTPS")
+        if timeout_seconds <= 0:
+            raise ValueError("backend timeout must be positive")
+        if protocol_version not in SUPPORTED_PROTOCOLS and protocol_version != "auto":
+            raise ValueError(f"unsupported protocol_version: {protocol_version!r}")
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
+        self.protocol_version = protocol_version
+        self._negotiated_protocol = PROTOCOL if protocol_version == "auto" else protocol_version
+        self.in_memory_handler = in_memory_handler
+        self.transport_retries = int(transport_retries)
+        self.headers = {"Content-Type": "application/json"}
+        if api_key_env:
+            token = os.environ.get(api_key_env)
+            if not token:
+                raise ValueError(f"missing backend token environment variable {api_key_env}")
+            self.headers["Authorization"] = "Bearer " + token
+        self.opener = urllib.request.build_opener(_NoRedirectHandler)
+        self.run_id = None
+        self.operations: list[dict[str, Any]] = []
+        self.last_costs = None
+        self._descriptor = None
+        self._closed = False
+
+    def _send_http(self, *, path: str, method: str, data: bytes | None) -> bytes:
+        if self.in_memory_handler is not None:
+            from .server import invoke_http_handler
+
+            status, _, raw = invoke_http_handler(
+                self.in_memory_handler,
+                method=method,
+                path=path,
+                body=data or b"",
+                headers=self.headers,
+            )
+            if status >= 400:
+                raise AgentTransportError(f"HTTP {status}: {raw.decode('utf-8', 'replace')[:512]}")
+            return raw
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers=self.headers,
+            method=method,
+        )
+        with self.opener.open(req, timeout=self.timeout_seconds) as response:
+            raw = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
+        return raw
+
+    def _transport_exchange(self, *, operation: str, proto: str, request: dict[str, Any], describe: bool) -> bytes:
+        prefix = PREFIX_BY_PROTOCOL[proto]
+        data = None if describe else json.dumps(request, ensure_ascii=False).encode("utf-8")
+        return self._send_http(path=prefix + "/" + operation, method="GET" if describe else "POST", data=data)
+
+
+class StdioMemoryBackend(_WireMemoryBackendCommon):
+    """Sandboxed JSONL stdio transport for mib-memory-backend/0.1 and 0.2.
+
+    Enables running external Track A memory backends inside network-isolated
+    Linux bwrap/unshare/OCI sandboxes without trusting remote HTTP state isolation.
+    """
+
+    def __init__(
+        self,
+        command: list[str],
+        *,
+        timeout_seconds: float = 120.0,
+        protocol_version: str = "auto",
+        sandbox_policy: SandboxPolicy | None = None,
+        env: dict[str, str] | None = None,
+        stage: list[dict[str, str]] | None = None,
+        persistent: bool = False,
+        transport_retries: int = 0,
+    ):
+        if timeout_seconds <= 0:
+            raise ValueError("backend timeout must be positive")
+        if protocol_version not in SUPPORTED_PROTOCOLS and protocol_version != "auto":
+            raise ValueError(f"unsupported protocol_version: {protocol_version!r}")
+        self.command = list(command)
+        self.timeout_seconds = float(timeout_seconds)
+        self.protocol_version = protocol_version
+        self._negotiated_protocol = PROTOCOL_V2 if protocol_version == "auto" else protocol_version
+        self.persistent = bool(persistent)
+        self.transport_retries = int(transport_retries)
+        self.sandbox: SandboxProcess = spawn_sandboxed_stdio(self.command, policy=sandbox_policy, env=env, stage=stage)
+        self.proc = self.sandbox.process
+        self.run_id = None
+        self.operations: list[dict[str, Any]] = []
+        self.last_costs = None
+        self._descriptor = None
+        self._closed = False
+        self._stderr_tail: collections.deque[str] = collections.deque()
+        self._stderr_len = 0
+        self._stderr_lock = threading.Lock()
+        if self.proc.stderr is not None:
+            threading.Thread(target=self._drain_stderr, daemon=True).start()
+
+    def _drain_stderr(self) -> None:
+        stream = self.proc.stderr
+        if stream is None:
+            return
+        try:
+            for chunk in iter(lambda: stream.read(4096), ""):
+                if not chunk:
+                    break
+                with self._stderr_lock:
+                    self._stderr_tail.append(chunk)
+                    self._stderr_len += len(chunk)
+                    while self._stderr_len > MAX_STDERR_TAIL_CHARS and self._stderr_tail:
+                        self._stderr_len -= len(self._stderr_tail.popleft())
+        except Exception:
+            return
+
+    def _stderr_snapshot(self) -> str:
+        with self._stderr_lock:
+            return "".join(self._stderr_tail)[-2000:]
+
+    def _transport_exchange(self, *, operation: str, proto: str, request: dict[str, Any], describe: bool) -> bytes:
+        if self.proc.poll() is not None:
+            raise AgentTransportError(f"stdio MemoryBackend exited with code {self.proc.returncode}: {self._stderr_snapshot()}")
+        line = json.dumps(request, separators=(",", ":"), ensure_ascii=False)
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        if hasattr(self.proc.stdout, "fileno"):
+            ready, _, _ = select.select([self.proc.stdout], [], [], self.timeout_seconds)
+            if not ready:
+                self.sandbox.terminate()
+                raise TimeoutError(f"stdio MemoryBackend timed out after {self.timeout_seconds}s")
+        response_line = self.proc.stdout.readline(MAX_RESPONSE_CHARS)
+        if not response_line:
+            raise AgentTransportError(f"stdio MemoryBackend closed output: {self._stderr_snapshot()}")
+        if not response_line.endswith("\n") and len(response_line) >= MAX_RESPONSE_CHARS:
+            raise AgentTransportError(f"stdio MemoryBackend response exceeded {MAX_RESPONSE_CHARS} characters")
+        return response_line.encode("utf-8")
+
+    def close(self):
+        try:
+            return super().close()
+        finally:
+            if not self.persistent:
+                self.sandbox.terminate()
+
+    def shutdown(self) -> None:
+        self.sandbox.terminate()

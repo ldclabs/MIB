@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .model_clients import ModelClient, TOKEN_BREAKDOWN_FIELDS
-from . import __version__
+from . import AGENT_PROTOCOL_V2, __version__
 from .types import ActStep, AgentOutput, Observation
 from .adapter_contract import require_accepted
 from .memory_backend import MemoryBackend, PROTOCOL_V2, check_backend_descriptor
@@ -463,10 +463,16 @@ class SameModelAgent:
         self.response_cache: dict[tuple[str, str], AgentOutput] = {}
         self.act_cache: dict[tuple[str, str], ActStep] = {}
         self.call_counter = 0
+        if self.backend is not None and (self.backend.describe().get("capabilities") or {}).get("artifact_introspection") is True:
+            self.export_artifacts = self._export_artifacts  # type: ignore[method-assign]
+            self.inject_artifacts = self._inject_artifacts  # type: ignore[method-assign]
+            self.describe_memory = self._describe_memory  # type: ignore[method-assign]
 
     def describe(self) -> dict[str, Any]:
+        backend_desc = check_backend_descriptor(self.backend.describe()) if self.backend is not None else None
+        persisted = self.backend is None or bool((backend_desc or {}).get("capabilities", {}).get("persisted_state"))
         return {
-            "protocol": "mib-agent/0.1",
+            "protocol": AGENT_PROTOCOL_V2,
             "implementation": {
                 "name": f"MIB Same-Model Agent {self.condition}",
                 "version": __version__,
@@ -479,6 +485,7 @@ class SameModelAgent:
                 "seedable": True, "structured_output": True,
                 "spontaneous_emissions": self.observe_decisions, "maintenance": self.backend is not None or self.maintenance_decisions,
                 "session_boundary": True,
+                "persisted_state": persisted,
             },
             "state": {"run_isolation": "hard", "request_idempotency": True},
             "extensions": {
@@ -486,7 +493,7 @@ class SameModelAgent:
                     "role": self.condition,
                     "same_model": True,
                     "memory_policy": self.policy.__class__.__name__ if self.backend is None else "external_backend",
-                    **({"backend": check_backend_descriptor(self.backend.describe())} if self.backend is not None else {}),
+                    **({"backend": backend_desc} if backend_desc is not None else {}),
                     "release_calibration_eligible": bool(self.empirical_eligible),
                 }
             },
@@ -556,6 +563,44 @@ class SameModelAgent:
             data = json.loads(state)
             self.long_term = [Observation(**row) for row in (data.get("observations") or [])]
         return {"accepted": True}
+
+    def export_state(self, *, run_id: str, request_id: str, virtual_time: str | None = None) -> dict[str, Any]:
+        self.virtual_time = virtual_time
+        self._finish_task()
+        if self.backend is not None:
+            if self.backend.describe()["capabilities"].get("persisted_state") is not True:
+                raise ValueError("memory backend does not support persisted_state")
+            return {"accepted": True, "state": self.backend.export_state(virtual_time=virtual_time)["state"]}
+        state = json.dumps({"observations": [asdict(o) for o in self.long_term]}, ensure_ascii=False, separators=(",", ":"))
+        return {"accepted": True, "state": state}
+
+    def _describe_memory(self) -> dict[str, Any]:
+        assert self.backend is not None
+        desc = self.backend.describe()
+        return {
+            "protocol": desc["protocol"],
+            "implementation": copy.deepcopy(desc["implementation"]),
+            "capabilities": {
+                "export_artifacts": True,
+                "inject_artifacts": True,
+                "retrieve_artifacts": True,
+                "consolidate_memory": bool(desc["capabilities"].get("maintenance")),
+            },
+        }
+
+    def _export_artifacts(self, request: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert self.backend is not None
+        scope = str((request or {}).get("scope", "all"))
+        res = self.backend.export_artifacts(scope=scope, virtual_time=self.virtual_time)
+        return {"artifacts": copy.deepcopy(res["artifacts"])}
+
+    def _inject_artifacts(self, request: dict[str, Any]) -> dict[str, Any]:
+        assert self.backend is not None
+        res = self.backend.inject_artifacts(
+            artifacts=list(request.get("artifacts") or []),
+            virtual_time=self.virtual_time,
+        )
+        return {"accepted": True, "artifact_ids": list(res.get("artifact_ids") or [])}
 
     def observe(self, *, run_id: str, request_id: str, observation: Observation) -> dict[str, Any]:
         key = (run_id, request_id)
@@ -627,13 +672,18 @@ class SameModelAgent:
         self.maintenance_cache[key] = result
         return result
 
-    def _backend_read_budget(self) -> dict[str, Any]:
-        budget = {"limit_chars": max(1, (self.max_memory_chars or 32768) - 4), "virtual_time": self.virtual_time}
-        if self.max_memory_tokens is not None:
+    def _backend_read_budget_with_limits(self, limit_chars: int, limit_tokens: int | None) -> dict[str, Any]:
+        budget: dict[str, Any] = {"limit_chars": max(1, int(limit_chars)), "virtual_time": self.virtual_time}
+        if limit_tokens is not None and self.backend is not None:
             desc = self.backend.describe()
             if desc["protocol"] == PROTOCOL_V2 and desc["capabilities"].get("token_budget") is True:
-                budget.update(limit_tokens=max(1, self.max_memory_tokens - 3), tokenizer=self.budget_tokenizer)
+                budget.update(limit_tokens=max(1, int(limit_tokens)), tokenizer=self.budget_tokenizer)
         return budget
+
+    def _backend_read_budget(self) -> dict[str, Any]:
+        raw_chars = max(1, (self.max_memory_chars or 32768) - 4)
+        raw_tokens = max(1, self.max_memory_tokens - 3) if self.max_memory_tokens is not None else None
+        return self._backend_read_budget_with_limits(raw_chars, raw_tokens)
 
     def _memory_context(self, query: str, hints: list[str] | None = None) -> tuple[str, bool, int]:
         if self.backend is not None:
@@ -704,10 +754,24 @@ class SameModelAgent:
     ) -> dict[str, Any]:
         self.call_counter += 1
         mem, truncated, selected_n = memory_override if memory_override is not None else self._memory_context(memory_query)
+        mem_tools = body.get("memory_tools") if isinstance(body, dict) else None
+        tools_section = ""
+        if isinstance(mem_tools, dict) and mem_tools.get("available"):
+            tools_section = (
+                "MEMORY_TOOLS_CONTRACT:\n"
+                "Before your final output, if remaining_hops > 0 you may emit one read-only memory lookup JSON object:\n"
+                '- Recall by query: {"type":"memory_recall","query":"<search terms>","content":null,"value":null}\n'
+                + (
+                    '- Expand item IDs: {"type":"memory_expand","item_ids":["<id>"],"content":null,"value":null}\n'
+                    if "memory_expand" in mem_tools["available"] else ""
+                )
+                + "\n"
+            )
         user = (
             f"MODE: {mode}\n"
             f"LONG_TERM_MEMORY_CONTEXT:\n{mem}\n\n"
             f"CURRENT_TASK_TRANSIENT_STATE:\n{self._transient_context()}\n\n"
+            f"{tools_section}"
             f"REQUEST:\n{json.dumps(body, ensure_ascii=False, sort_keys=True)}\n"
         )
         messages = [
@@ -821,21 +885,41 @@ class SameModelAgent:
     def _call_with_memory_tools(self, *, mode: str, body: dict[str, Any], memory_query: str, seed_key: str) -> dict[str, Any]:
         """Run a business-model call with optional bounded read-only multi-hop memory tools.
 
-        All hops share the exact same final rendered memory budget (chars and/or
-        o200k_base tokens); no hop may mutate world state or memory.
+        All hops of a single decision share ONE cumulative unique memory budget
+        (``1.0 * max_memory_chars`` and/or ``1.0 * max_memory_tokens``), closing
+        any ``(max_hops + 1) * B`` leakage channel across prompt turns.
         """
         if self.memory_tools_max_hops <= 0:
             return self._call(mode=mode, body=body, memory_query=memory_query, seed_key=seed_key)
 
         limit_chars = self.max_memory_chars if self.max_memory_chars is not None else (32768 if self.backend is not None else None)
+        limit_tokens = self.max_memory_tokens
         can_expand = self.backend is not None and self.backend.describe()["capabilities"].get("expand") is True
-        collected_contents: list[str] = []
-        seen_contents: set[str] = set()
         truncated_any = False
 
-        def _fetch_items(op: str, *, query: str = "", item_ids: list[str] | None = None) -> tuple[list[str], bool]:
+        # Reserve ~35% of the single-decision budget on Hop 0 so follow-up hops
+        # have guaranteed headroom within the shared 1.0x cumulative cap.
+        hop0_render_chars = (
+            min(limit_chars, max(1, int(math.ceil(limit_chars * 0.65))))
+            if limit_chars is not None else None
+        )
+        hop0_render_tokens = (
+            min(limit_tokens, max(1, int(math.ceil(limit_tokens * 0.65))))
+            if limit_tokens is not None else None
+        )
+
+        def _fetch_items(
+            op: str,
+            *,
+            query: str = "",
+            item_ids: list[str] | None = None,
+            budget_chars: int | None,
+            budget_tokens: int | None,
+        ) -> tuple[list[str], bool]:
             if self.backend is not None:
-                kwargs = self._backend_read_budget()
+                req_chars = max(1, (budget_chars if budget_chars is not None else 32768) - 4)
+                req_tokens = max(1, budget_tokens - 3) if budget_tokens is not None else None
+                kwargs = self._backend_read_budget_with_limits(req_chars, req_tokens)
                 if op == "expand":
                     res = self.backend.expand(item_ids=list(item_ids or []), **kwargs)
                 else:
@@ -847,43 +931,65 @@ class SameModelAgent:
             sel, trunc = self.policy.select(
                 available,
                 query=query,
-                limit_chars=self.max_memory_chars,
-                limit_tokens=self.max_memory_tokens,
+                limit_chars=budget_chars,
+                limit_tokens=budget_tokens,
                 tokenizer=self.budget_tokenizer,
             )
             return [observation_text(o) for o in sel], trunc
 
-        initial_items, init_trunc = _fetch_items("retrieve", query=memory_query)
+        initial_items, init_trunc = _fetch_items(
+            "retrieve",
+            query=memory_query,
+            budget_chars=hop0_render_chars,
+            budget_tokens=hop0_render_tokens,
+        )
         truncated_any |= init_trunc
-        for c in initial_items:
-            if c not in seen_contents:
-                seen_contents.add(c); collected_contents.append(c)
+        unique_initial = list(dict.fromkeys(initial_items))
+        _, init_omitted, init_indices = bounded_memory_lines(
+            unique_initial,
+            hop0_render_chars,
+            limit_tokens=hop0_render_tokens,
+            tokenizer=self.budget_tokenizer,
+        )
+        truncated_any |= init_omitted
+        exposed_contents: list[str] = [unique_initial[i] for i in init_indices]
 
         for hop in range(self.memory_tools_max_hops + 1):
             mem_text, omitted, indices = bounded_memory_lines(
-                collected_contents,
+                exposed_contents,
                 limit_chars,
-                limit_tokens=self.max_memory_tokens,
+                limit_tokens=limit_tokens,
                 tokenizer=self.budget_tokenizer,
             )
             truncated_any |= omitted
+            exposed_contents = [exposed_contents[i] for i in indices]
+            used_chars = len(mem_text) if exposed_contents else 0
+            used_tokens = count_tokens(mem_text, self.budget_tokenizer) if (exposed_contents and limit_tokens is not None) else 0
             mem_row: dict[str, Any] = {
                 "condition": self.condition,
-                "available": len(collected_contents),
+                "available": len(exposed_contents),
                 "selected": len(indices),
                 "selected_chars": len(mem_text),
+                "decision_cumulative_chars": used_chars,
                 "truncated": truncated_any,
                 "hop": hop,
             }
-            if self.max_memory_tokens is not None:
+            if limit_tokens is not None:
                 mem_row["selected_tokens"] = count_tokens(mem_text, self.budget_tokenizer)
+                mem_row["decision_cumulative_tokens"] = used_tokens
             self.recorder.record_memory(mem_row)
 
-            available = (["memory_recall", "memory_expand"] if can_expand else ["memory_recall"]) if hop < self.memory_tools_max_hops else []
+            rem_chars = (limit_chars - used_chars - (1 if exposed_contents else 0)) if limit_chars is not None else None
+            rem_tokens = (limit_tokens - used_tokens) if limit_tokens is not None else None
+            budget_exhausted = (rem_chars is not None and rem_chars < 5) or (rem_tokens is not None and rem_tokens < 2)
+            available = (
+                (["memory_recall", "memory_expand"] if can_expand else ["memory_recall"])
+                if (hop < self.memory_tools_max_hops and not budget_exhausted) else []
+            )
             hop_body = {
                 **body,
                 "memory_tools": {
-                    "remaining_hops": self.memory_tools_max_hops - hop,
+                    "remaining_hops": (self.memory_tools_max_hops - hop) if available else 0,
                     "available": available,
                 },
             }
@@ -897,12 +1003,30 @@ class SameModelAgent:
             typ = obj.get("type")
             if typ in available:
                 if typ == "memory_recall":
-                    extra_items, extra_trunc = _fetch_items("retrieve", query=str(obj.get("query") or ""))
+                    extra_items, extra_trunc = _fetch_items(
+                        "retrieve",
+                        query=str(obj.get("query") or ""),
+                        budget_chars=rem_chars,
+                        budget_tokens=rem_tokens,
+                    )
                 else:
-                    extra_items, extra_trunc = _fetch_items("expand", item_ids=list(obj.get("item_ids") or []))
+                    extra_items, extra_trunc = _fetch_items(
+                        "expand",
+                        item_ids=list(obj.get("item_ids") or []),
+                        budget_chars=rem_chars,
+                        budget_tokens=rem_tokens,
+                    )
                 truncated_any |= extra_trunc
-                # Give the requested result priority when the previous context was full.
-                collected_contents = list(dict.fromkeys([*extra_items, *collected_contents]))
+                # Monotonically grow the decision's exposed unique set within the 1.0x total cap.
+                candidate_union = list(dict.fromkeys([*exposed_contents, *extra_items]))
+                _, union_omitted, union_indices = bounded_memory_lines(
+                    candidate_union,
+                    limit_chars,
+                    limit_tokens=limit_tokens,
+                    tokenizer=self.budget_tokenizer,
+                )
+                truncated_any |= union_omitted
+                exposed_contents = [candidate_union[i] for i in union_indices]
                 continue
             return obj
         return obj

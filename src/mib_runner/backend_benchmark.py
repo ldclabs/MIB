@@ -1,29 +1,35 @@
 """Evaluator-owned fixed-business-agent comparison over runtime memory backends.
 
-This does not admit a backend to the official benchmark or replace the B0–B3
-empirical calibration. Each arm retains a standard, independently verifiable
-MIBReport; the outer report binds the shared business harness and backend costs.
+This unified Multi-Arm Track A engine compares an external memory backend
+(HTTP or sandboxed stdio) against B0 (NullMemoryBackend) and optionally the
+reference policies B1..B3 under an identical business LLM, prompt, tool surface,
+decoding parameters, and context token/character budget. Each arm retains a
+standard, independently verifiable MIBReport; the outer report binds the shared
+business harness, paired comparisons, memory pressure, and backend costs.
 """
 from __future__ import annotations
 
 import argparse
 import copy
-import json
 import hashlib
+import json
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import AGENT_PROTOCOL_V2, __version__
 from .adapter_contract import CONTRACT_VERSION, digest
 from .benchmark import build_pack_report, intervention_schedule, session_isolation_policy
 from .checkpoint import CheckpointStore, execute_units
 from .episode import materialize_episode_plan
-from .scoring import instance_key
+from .experimental.transfer_diagnostics import DEFAULT_EPSILON, build_transfer_diagnostics
+from .experimental.transfer_matrix import eligible_transfer_templates, run_transfer_matrix
+from .leaderboard import paired_compare_reports
 from .memory_backend import (
     HttpMemoryBackend,
     NullMemoryBackend,
     PROTOCOL_V2,
+    StdioMemoryBackend,
     V1_OPERATIONS,
     V2_OPERATIONS,
     check_backend_descriptor,
@@ -32,95 +38,287 @@ from .memory_backend import (
 from .model_clients import DeterministicStubModelClient, TOKEN_BREAKDOWN_FIELDS, build_model_client
 from .report import validate_report, verify_score
 from .runner import run_scenario
-from .tokenizer import DEFAULT_TOKENIZER, tokenizer_identity
 from .same_model_agent import InvocationRecorder, SameModelAgent, load_prompt
-from .same_model_calibration import (build_experiment_lock, load_experiment, load_experiment_templates,
-                                     _preflight_statelessness)
+from .same_model_calibration import (
+    _preflight_statelessness,
+    _retry_rates_balanced,
+    build_experiment_lock,
+    load_experiment,
+    load_experiment_templates,
+    memory_pressure,
+    require_memory_pressure,
+)
+from .scoring import instance_key
+from .tokenizer import DEFAULT_TOKENIZER, tokenizer_identity
 from .validation import load_json, validate_scenario
 
-REPORT_VERSION = "0.2.1"
+REPORT_VERSION = "0.3.0"
 CONDITIONS = ("B0", "candidate")
+SUPPORTED_BASELINES = ("B0", "B1", "B2", "B3")
 
 
-def backend_factory(spec):
-    allowed = {"base_url", "timeout_seconds", "api_key_env", "allow_remote_http", "protocol_version"}
+def resolve_baseline_arms(settings: dict[str, Any] | None) -> tuple[str, ...]:
+    raw = (settings or {}).get("baseline_arms")
+    if raw is None:
+        return ("B0",)
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("execution.baseline_arms must be a non-empty list of baseline identifiers")
+    unknown = sorted(set(raw) - set(SUPPORTED_BASELINES))
+    if unknown:
+        raise ValueError(f"unsupported baseline_arms: {unknown}; supported: {list(SUPPORTED_BASELINES)}")
+    if len(raw) != len(set(raw)):
+        raise ValueError("execution.baseline_arms must not contain duplicates")
+    if "B0" not in raw:
+        raise ValueError("execution.baseline_arms must include 'B0'")
+    return tuple(b for b in SUPPORTED_BASELINES if b in raw)
+
+
+def backend_factory(spec: dict[str, Any]):
+    transport = spec.get("transport")
+    is_stdio = transport == "stdio" or (transport is None and "command" in spec)
+    if is_stdio:
+        allowed = {
+            "transport", "command", "cwd", "env", "timeout_seconds",
+            "protocol_version", "max_transport_retries", "retry_backoff_s",
+        }
+        if set(spec) - allowed:
+            raise ValueError(f"unknown stdio memory_backend fields: {sorted(set(spec) - allowed)}")
+        kwargs = {k: v for k, v in spec.items() if k != "transport"}
+        return lambda: StdioMemoryBackend(**kwargs)
+    allowed = {
+        "transport", "base_url", "timeout_seconds", "api_key_env",
+        "allow_remote_http", "protocol_version", "max_transport_retries", "retry_backoff_s",
+    }
     if set(spec) - allowed:
-        raise ValueError(f"unknown memory_backend fields: {sorted(set(spec) - allowed)}")
-    return lambda: HttpMemoryBackend(**spec)
+        raise ValueError(f"unknown http memory_backend fields: {sorted(set(spec) - allowed)}")
+    kwargs = {k: v for k, v in spec.items() if k != "transport"}
+    return lambda: HttpMemoryBackend(**kwargs)
 
 
 def backend_episode_plan(cfg, paths):
     profile = load_json(paths["profile"])
-    return materialize_episode_plan(profile, list((cfg.get("execution") or {}).get("instance_seeds", [101])),
-        static_templates=load_experiment_templates(paths) if not profile.get("programs") else None)
+    return materialize_episode_plan(
+        profile,
+        list((cfg.get("execution") or {}).get("instance_seeds", [101])),
+        static_templates=load_experiment_templates(paths) if not profile.get("programs") else None,
+    )
+
+
+def _arm_order(arms: tuple[str, ...], index: int) -> list[str]:
+    if len(arms) == 2:
+        return list(arms if index % 2 == 0 else tuple(reversed(arms)))
+    offset = index % len(arms)
+    return list(arms[offset:] + arms[:offset])
+
+
+def _backend_memory_pressure(cfg: dict[str, Any], templates: list[dict[str, Any]]) -> dict[str, Any]:
+    settings = cfg.get("execution") or {}
+    agent_cfg = cfg["agent"]
+    baseline_arms = resolve_baseline_arms(settings)
+    budgeted_arms = [b for b in baseline_arms if b != "B0"] or ["B1"]
+    char_limit = agent_cfg.get("max_memory_chars")
+    tok_limit = agent_cfg.get("max_memory_tokens")
+    synth_cfg = {
+        "agent": {
+            **agent_cfg,
+            "memory_char_limits": {arm: char_limit for arm in budgeted_arms} if char_limit is not None else {},
+            "memory_token_limits": {arm: tok_limit for arm in budgeted_arms} if tok_limit is not None else {},
+        },
+        "calibration": {
+            "instance_seeds": list(settings.get("instance_seeds", [101])),
+            "min_memory_pressure": float(settings.get("min_memory_pressure", 1.0)),
+            "purpose": settings.get("purpose", "development"),
+        },
+    }
+    return memory_pressure(synth_cfg, templates)
+
+
+def _build_paired_comparisons(
+    reports: dict[str, dict[str, Any]],
+    baseline_arms: tuple[str, ...],
+    *,
+    bootstrap_resamples: int = 0,
+    bootstrap_seed: int | str = "mib-backend-0.3",
+) -> dict[str, dict[str, Any]]:
+    cand = reports["candidate"]
+    cand_score = float(cand["aggregates"]["mib_score"]["final_score"])
+    cand_dims = {d["dimension"]: float(d["score"]) for d in cand["aggregates"]["dimensions"]}
+    comparisons: dict[str, dict[str, Any]] = {}
+    for base in baseline_arms:
+        b_rep = reports[base]
+        b_score = float(b_rep["aggregates"]["mib_score"]["final_score"])
+        b_dims = {d["dimension"]: float(d["score"]) for d in b_rep["aggregates"]["dimensions"]}
+        entry: dict[str, Any] = {
+            "baseline_arm": base,
+            "candidate_mib_score": cand_score,
+            "baseline_mib_score": b_score,
+            "mib_score_delta": cand_score - b_score,
+            "dimension_deltas": {
+                dim: cand_dims[dim] - b_dims.get(dim, 0.0)
+                for dim in sorted(cand_dims)
+            },
+        }
+        if bootstrap_resamples > 0:
+            try:
+                paired = paired_compare_reports(
+                    cand,
+                    b_rep,
+                    resamples=bootstrap_resamples,
+                    seed=f"{bootstrap_seed}:{base}",
+                )
+                entry["paired_ci"] = paired["paired_ci"]
+                entry["statistically_distinguishable"] = paired["statistically_distinguishable"]
+            except ValueError:
+                pass
+        comparisons[base] = entry
+    return comparisons
 
 
 def build_backend_lock(cfg, paths, descriptor, *, episode_plan=None):
     check_backend_descriptor(descriptor)
+    settings = cfg.get("execution") or {}
+    baseline_arms = resolve_baseline_arms(settings)
+    arms = (*baseline_arms, "candidate")
+    transport_spec = cfg.get("memory_backend") or {}
+    is_stdio = transport_spec.get("transport") == "stdio" or (
+        transport_spec.get("transport") is None and "command" in transport_spec
+    )
     lock = build_experiment_lock(cfg, paths)
     lock.pop("digest")
-    lock.update(kind="MIBMemoryBackendExperimentLock", version=REPORT_VERSION,
-                adapter_contract_version=CONTRACT_VERSION,
-                backend_protocol=descriptor["protocol"], backend_descriptor=descriptor)
-    lock["conditions"] = {"B0": {"memory_backend": "NullMemoryBackend"},
-                          "candidate": {"memory_backend": "HTTP", "descriptor_digest": digest(descriptor)}}
+    lock.update(
+        kind="MIBMemoryBackendExperimentLock",
+        version=REPORT_VERSION,
+        adapter_contract_version=CONTRACT_VERSION,
+        backend_protocol=descriptor["protocol"],
+        backend_descriptor=descriptor,
+    )
+    conds: dict[str, dict[str, Any]] = {"B0": {"memory_backend": "NullMemoryBackend"}}
+    for arm in baseline_arms:
+        if arm == "B1":
+            conds["B1"] = {"memory_policy": "FullContextPolicy"}
+        elif arm == "B2":
+            conds["B2"] = {"memory_policy": "LexicalRetrievalPolicy", "top_k": int(cfg["agent"].get("retrieval_top_k", 4))}
+        elif arm == "B3":
+            conds["B3"] = {
+                "memory_policy": "StructuredMemoryPolicy",
+                "top_k": int(cfg["agent"].get("structured_top_k", 10)),
+                "salient_k": int(cfg["agent"].get("structured_salient_k", 6)),
+            }
+    conds["candidate"] = {
+        "memory_backend": "STDIO" if is_stdio else "HTTP",
+        "descriptor_digest": digest(descriptor),
+    }
+    lock["conditions"] = conds
     lock["model"]["seed_base"] = cfg["model"].get("seed_base", "mib-backend-0.1")
     lock["memory_runtime"] = copy.deepcopy(cfg["agent"])
-    lock["execution"] = copy.deepcopy(cfg.get("execution", {}))
+    lock["execution"] = copy.deepcopy(settings)
     templates, instances = episode_plan if episode_plan is not None else backend_episode_plan(cfg, paths)
     lock["templates_digest"] = digest(templates)
     lock["episode_plan"] = [instance_key(s) for s in instances]
-    lock["backend_transport"] = copy.deepcopy(cfg["memory_backend"])
-    # Backend transport has only an environment-variable name, never a token.
-    lock["allowed_condition_differences"] = ["memory_backend", "memory_context", "backend_internal_work_and_cost"]
-    lock["condition_order_policy"] = "two_arm_alternating_by_instance_repetition_v1"
+    sanitized_transport = copy.deepcopy(transport_spec)
+    if isinstance(sanitized_transport.get("env"), dict):
+        sanitized_transport["env_fingerprints"] = {
+            k: hashlib.sha256(str(v).encode("utf-8")).hexdigest()
+            for k, v in sorted(sanitized_transport.pop("env").items())
+        }
+    lock["backend_transport"] = sanitized_transport
+    # Backend transport never stores secret tokens in the lock.
+    lock["allowed_condition_differences"] = ["memory_backend", "memory_policy", "memory_context", "backend_internal_work_and_cost"]
+    lock["condition_order_policy"] = (
+        "two_arm_alternating_by_instance_repetition_v1"
+        if len(arms) == 2 else "counterbalanced_latin_rotation_v1"
+    )
     lock["digest"] = digest(lock)
     return lock
 
 
+def _calls_retry_telemetry(rows: list[dict[str, Any]]) -> dict[str, int]:
+    final_attempts = [r for r in rows if r.get("terminal_error") is not False]
+    logical_calls = len(final_attempts)
+    retried_calls = sum(int(r.get("attempt", 0) > 0 or r.get("http_retries", 0) > 0) for r in final_attempts)
+    return {"logical_calls": logical_calls, "retried_calls": retried_calls}
+
+
 def fairness_from_evidence(lock, calls, reports, preflight):
     parameters = lock["model"].get("parameters", {})
-    checks = {"statelessness_preflight": preflight.get("passed") is True
-                  and isinstance(preflight.get("first_a_digest"), str)
-                  and preflight.get("first_a_digest") == preflight.get("second_a_digest")
-                  and not preflight.get("error"),
-              "deterministic_or_seeded_decoding": float(parameters.get("temperature", 0)) == 0
-                  or "seed" in parameters or lock["model"].get("seed_policy") == "paired_per_call"}
-    for key, expected in [("system_prompt_sha", lock["system_prompt_sha256"]),
-                          ("reasoning_policy_sha", lock["reasoning_policy_sha256"])]:
-        checks[key] = bool(all(calls.values())) and all(r.get(key) == expected for rows in calls.values() for r in rows)
-    for key, expected in [("model_identity", lock.get("business_model_identity")),
-                          ("decoding_fingerprint", lock.get("decoding_fingerprint")),
-                          ("seed_policy", lock["model"].get("seed_policy"))]:
-        checks[key] = bool(all(calls.values())) and all(r.get(key) == expected for rows in calls.values() for r in rows)
+    arms = list(lock.get("conditions", {}).keys()) or list(CONDITIONS)
+    checks: dict[str, bool] = {
+        "statelessness_preflight": (
+            preflight.get("passed") is True
+            and isinstance(preflight.get("first_a_digest"), str)
+            and preflight.get("first_a_digest") == preflight.get("second_a_digest")
+            and not preflight.get("error")
+        ),
+        "deterministic_or_seeded_decoding": (
+            float(parameters.get("temperature", 0)) == 0
+            or "seed" in parameters
+            or lock["model"].get("seed_policy") == "paired_per_call"
+        ),
+    }
+    have_all_arm_calls = bool(arms) and all(bool(calls.get(arm)) for arm in arms)
+    for key, expected in [
+        ("system_prompt_sha", lock["system_prompt_sha256"]),
+        ("reasoning_policy_sha", lock["reasoning_policy_sha256"]),
+    ]:
+        checks[key] = have_all_arm_calls and all(r.get(key) == expected for arm in arms for r in calls.get(arm, []))
+    for key, expected in [
+        ("model_identity", lock.get("business_model_identity")),
+        ("decoding_fingerprint", lock.get("decoding_fingerprint")),
+        ("seed_policy", lock["model"].get("seed_policy")),
+    ]:
+        checks[key] = have_all_arm_calls and all(r.get(key) == expected for arm in arms for r in calls.get(arm, []))
     checks["condition_label_hidden"] = all(not r.get("condition_label_visible") for rows in calls.values() for r in rows)
     checks["model_execution_clean"] = all(
         not (r.get("terminal_error") is True or (r.get("error") and r.get("recovered") is not True))
-        for rows in calls.values() for r in rows
+        for rows in calls.values()
+        for r in rows
     )
+    if lock.get("version") == "0.3.0":
+        retry_ok, _ = _retry_rates_balanced([_calls_retry_telemetry(calls.get(arm, [])) for arm in arms])
+        checks["retry_rate_balanced"] = retry_ok
     keyed = {}
     for arm, report in reports.items():
-        keyed[arm] = {(r["scenario_instance_id"], r["repetition"], r["condition"], r.get("ablation_id")):
-            (r.get("agent_seed"), r.get("validity", {}).get("instance_spec_digest"))
-            for r in report["results"]["runs"]}
-    checks["paired_program_and_seed"] = keyed.get("B0") == keyed.get("candidate") and bool(keyed.get("B0"))
-    checks["lifecycle_valid"] = all(r.get("validity", {}).get("runner_valid") is True
-        for report in reports.values() for r in report["results"]["runs"])
-    return {"valid": all(checks.values()), "checks": checks,
-            "scope": "fixed evaluator business agent/model/prompt/tools/sampling/budgets; backend internal models/work may differ"}
+        keyed[arm] = {
+            (r["scenario_instance_id"], r["repetition"], r["condition"], r.get("ablation_id")): (
+                r.get("agent_seed"),
+                r.get("validity", {}).get("instance_spec_digest"),
+            )
+            for r in report["results"]["runs"]
+        }
+    cand_keys = keyed.get("candidate")
+    checks["paired_program_and_seed"] = bool(cand_keys) and all(
+        keyed.get(arm) == cand_keys for arm in arms if arm != "candidate"
+    )
+    checks["lifecycle_valid"] = all(
+        r.get("validity", {}).get("runner_valid") is True
+        for report in reports.values()
+        for r in report["results"]["runs"]
+    )
+    return {
+        "valid": all(checks.values()),
+        "checks": checks,
+        "scope": "fixed evaluator business agent/model/prompt/tools/sampling/budgets; backend internal models/work may differ",
+    }
 
 
 def _episode_costs(operations, backend_ids):
     """Cumulative receipts restart at each backend reset."""
-    last = {op.get("run_id"): op["costs"] for op in operations
-            if op.get("cost_scope") == "cumulative_run" and isinstance(op.get("costs"), dict)}
+    last = {
+        op.get("run_id"): op["costs"]
+        for op in operations
+        if op.get("cost_scope") == "cumulative_run" and isinstance(op.get("costs"), dict)
+    }
     if len(backend_ids) <= 1:
         return last.get(backend_ids[0]) if backend_ids else None
     if any(rid not in last for rid in backend_ids):
         return None
     parts = [last[rid] for rid in backend_ids]
-    if any(not isinstance(part.get("receipts"), list) or not isinstance(part.get("unreported_stages"), list)
-           or type(part.get("accounting_complete")) is not bool for part in parts):
+    if any(
+        not isinstance(part.get("receipts"), list)
+        or not isinstance(part.get("unreported_stages"), list)
+        or type(part.get("accounting_complete")) is not bool
+        for part in parts
+    ):
         return None
     return {
         "receipts": [receipt for part in parts for receipt in part["receipts"]],
@@ -130,29 +328,50 @@ def _episode_costs(operations, backend_ids):
 
 
 def _business_usage(calls):
-    fields = {**{k: k for k in TOKEN_BREAKDOWN_FIELDS},
-              "input_tokens": "model_input_tokens", "output_tokens": "model_output_tokens"}
+    fields = {
+        **{k: k for k in TOKEN_BREAKDOWN_FIELDS},
+        "input_tokens": "model_input_tokens",
+        "output_tokens": "model_output_tokens",
+    }
     usage = [c.get("usage") or {} for c in calls]
-    return {name: sum(u[key] for u in usage) for key, name in fields.items()
-            if usage and all(type(u.get(key)) is int for u in usage)}
+    return {
+        name: sum(u[key] for u in usage)
+        for key, name in fields.items()
+        if usage and all(type(u.get(key)) is int for u in usage)
+    }
 
 
 def verify_backend_report(report):
     errors = []
-    if report.get("kind") != "MIBMemoryBackendReport" or report.get("report_version") not in {"0.1.0", "0.2.0", REPORT_VERSION}:
+    ver = report.get("report_version")
+    if report.get("kind") != "MIBMemoryBackendReport" or ver not in {"0.1.0", "0.2.0", "0.2.1", REPORT_VERSION}:
         return {"valid": False, "errors": ["unsupported memory backend report version"]}
     lock = report.get("experiment_lock", {})
-    if "tokenizer_identity" in lock and lock["tokenizer_identity"] != tokenizer_identity(lock["memory_runtime"].get("budget_tokenizer", DEFAULT_TOKENIZER)):
+    if "tokenizer_identity" in lock and lock["tokenizer_identity"] != tokenizer_identity(
+        lock["memory_runtime"].get("budget_tokenizer", DEFAULT_TOKENIZER)
+    ):
         errors.append("tokenizer implementation differs from the experiment lock")
     if lock.get("digest") != digest({k: v for k, v in lock.items() if k != "digest"}):
         errors.append("experiment lock digest mismatch")
-    if lock.get("adapter_contract_version") != CONTRACT_VERSION or set(lock.get("conditions", {})) != set(CONDITIONS):
-        errors.append("experiment lock contract/conditions mismatch")
+    lock_conds = list(lock.get("conditions", {}).keys())
+    if ver in {"0.1.0", "0.2.0", "0.2.1"}:
+        expected_arms = CONDITIONS
+        if lock.get("adapter_contract_version") != CONTRACT_VERSION or set(lock_conds) != set(CONDITIONS):
+            errors.append("experiment lock contract/conditions mismatch")
+    else:
+        try:
+            baselines = resolve_baseline_arms(lock.get("execution"))
+            expected_arms = (*baselines, "candidate")
+        except ValueError:
+            expected_arms = ()
+            errors.append("invalid baseline_arms in experiment lock")
+        if lock.get("adapter_contract_version") != CONTRACT_VERSION or tuple(lock_conds) != expected_arms:
+            errors.append("experiment lock contract/conditions mismatch")
     if report.get("evidence_digest") != digest({"calls": report.get("business_calls"), "backends": report.get("backend_runs")}):
         errors.append("runtime evidence digest mismatch")
     reports = report.get("reports", {})
-    if set(reports) != set(CONDITIONS):
-        errors.append("both backend arms are required")
+    if not expected_arms or set(reports) != set(expected_arms):
+        errors.append("required comparison arms are missing from reports")
     for arm, child in reports.items():
         result = verify_score(child)
         errors.extend(f"{arm}: {e}" for e in result["errors"])
@@ -161,12 +380,26 @@ def verify_backend_report(report):
     expected = fairness_from_evidence(lock, report.get("business_calls", {}), reports, report.get("preflight", {}))
     if report.get("fairness_audit") != expected:
         errors.append("fairness audit disagrees with runtime evidence")
+    if ver == "0.3.0" and expected_arms:
+        baselines = tuple(a for a in expected_arms if a != "candidate")
+        settings = lock.get("execution") or {}
+        expected_cmp = _build_paired_comparisons(
+            reports,
+            baselines,
+            bootstrap_resamples=int(settings.get("bootstrap_resamples", 0)),
+            bootstrap_seed=settings.get("bootstrap_seed", "mib-backend-0.3"),
+        )
+        if report.get("paired_comparisons") != expected_cmp:
+            errors.append("paired_comparisons disagrees with child report scores")
     schedule = report.get("schedule", [])
-    modern = report.get("report_version") != "0.1.0"
+    modern = ver != "0.1.0"
     if modern:
         units = [(s.get("scenario_instance_id"), s.get("repetition")) for s in schedule]
-        planned_units = [(iid, rep) for iid in lock.get("episode_plan", [])
-                         for rep in range(int(lock.get("execution", {}).get("repetitions", 1)))]
+        planned_units = [
+            (iid, rep)
+            for iid in lock.get("episode_plan", [])
+            for rep in range(int(lock.get("execution", {}).get("repetitions", 1)))
+        ]
         expected_units = set(planned_units)
         if units != planned_units:
             errors.append("condition schedule differs from the order of the frozen episode plan")
@@ -174,21 +407,33 @@ def verify_backend_report(report):
             full = [r for r in child.get("results", {}).get("runs", []) if r["condition"] == "full"]
             if [(r["scenario_instance_id"], r["repetition"]) for r in full] != planned_units:
                 errors.append(f"{arm}: incomplete frozen episode plan")
-            if any(s.get("template_id") != r.get("template_id") or
-                   (r.get("instance_seed") is not None and s.get("seed") != r["instance_seed"])
-                   for s, r in zip(schedule, full)):
+            if any(
+                s.get("template_id") != r.get("template_id")
+                or (r.get("instance_seed") is not None and s.get("seed") != r["instance_seed"])
+                for s, r in zip(schedule, full)
+            ):
                 errors.append(f"{arm}: scheduled Template/seed differs from executed full condition")
     else:
         units = [(s.get("template_id"), str(s.get("seed")), s.get("repetition")) for s in schedule]
-        expected_units = {(r["template_id"], str(r.get("instance_seed")), r["repetition"])
-            for r in reports.get("B0", {}).get("results", {}).get("runs", []) if r.get("condition") == "full"}
-    if len(units) != len(set(units)) or set(units) != expected_units or any(
-        s.get("order") != list(CONDITIONS if i % 2 == 0 else tuple(reversed(CONDITIONS))) for i, s in enumerate(schedule)):
-        errors.append("condition schedule differs from paired alternating execution policy")
+        expected_units = {
+            (r["template_id"], str(r.get("instance_seed")), r["repetition"])
+            for r in reports.get("B0", {}).get("results", {}).get("runs", [])
+            if r.get("condition") == "full"
+        }
+    if (
+        len(units) != len(set(units))
+        or set(units) != expected_units
+        or (expected_arms and any(s.get("order") != _arm_order(expected_arms, i) for i, s in enumerate(schedule)))
+    ):
+        errors.append("condition schedule differs from paired execution policy")
     if report.get("total_cost") is not None or report.get("accounting_complete") is not False:
         errors.append("total cost must remain unknown while provider retries/pricing are unmeasured")
-    if set(report.get("backend_runs", {})) != set(CONDITIONS) or set(report.get("business_calls", {})) != set(CONDITIONS):
-        errors.append("backend and business evidence must cover both conditions")
+    expected_backend_arms = {"B0", "candidate"}
+    if set(report.get("backend_runs", {})) != expected_backend_arms or (
+        expected_arms and set(report.get("business_calls", {})) != set(expected_arms)
+    ):
+        errors.append("backend and business evidence must cover all scheduled conditions")
+    multi_hop = int((lock.get("memory_runtime") or {}).get("memory_tools_max_hops", 0)) > 0
     for arm, runs in report.get("backend_runs", {}).items():
         expected_ids = {r["run_id"] for r in reports.get(arm, {}).get("results", {}).get("runs", [])}
         if len(runs) != len(expected_ids) or {r.get("agent_run_id") for r in runs} != expected_ids:
@@ -214,7 +459,9 @@ def verify_backend_report(report):
                 errors.append(f"{arm}: failed backend operation must invalidate agent run")
             if run.get("cost_scope") != "cumulative_run":
                 errors.append(f"{arm}: unsupported backend cost scope")
-            if child.get("validity", {}).get("runner_valid") is True and (not operations or operations[0].get("operation") != "reset" or operations[-1].get("operation") != "close"):
+            if child.get("validity", {}).get("runner_valid") is True and (
+                not operations or operations[0].get("operation") != "reset" or operations[-1].get("operation") != "close"
+            ):
                 errors.append(f"{arm}: successful run requires reset through close lifecycle evidence")
             is_v2 = lock.get("backend_protocol") == PROTOCOL_V2
             allowed_ops = V2_OPERATIONS if is_v2 else V1_OPERATIONS
@@ -223,10 +470,13 @@ def verify_backend_report(report):
             if child.get("validity", {}).get("runner_valid") is True:
                 session = child.get("session_isolation", {})
                 n = 1 + (session.get("boundaries", 0) if session.get("mode") == "persisted_state" else 0)
-                if (len(backend_ids) != n or backend_ids[:1] != [run.get("backend_run_id")]
+                if (
+                    len(backend_ids) != n
+                    or backend_ids[:1] != [run.get("backend_run_id")]
                     or [op.get("run_id") for op in operations if op.get("operation") == "reset"] != backend_ids
                     or [op.get("run_id") for op in operations if op.get("operation") == "close"] != backend_ids
-                    or [op.get("run_id") for op in operations if op.get("operation") == "restore"] != backend_ids[1:]):
+                    or [op.get("run_id") for op in operations if op.get("operation") == "restore"] != backend_ids[1:]
+                ):
                     errors.append(f"{arm}: backend session lifecycle mismatch")
             for op in operations:
                 operation = op.get("operation")
@@ -250,20 +500,47 @@ def verify_backend_report(report):
                             requested_tok = max(1, int(tok_limit) - 3) if tok_limit is not None else None
                             tokenizer = str(lock["memory_runtime"].get("budget_tokenizer", "o200k_base"))
                             wire_tokens = is_v2 and lock["backend_descriptor"]["capabilities"].get("token_budget") is True
-                            validate_retrieval(retrieval, requested_limit, limit_tokens=requested_tok if wire_tokens else None, tokenizer=tokenizer)
-                            if retrieval.get("limit_chars") != requested_limit:
-                                raise ValueError("memory budget mismatch")
-                            if requested_tok is not None and wire_tokens and (retrieval.get("limit_tokens") != requested_tok or retrieval.get("tokenizer") != tokenizer):
-                                raise ValueError("memory token budget mismatch")
+                            actual_char_cap = int(retrieval.get("limit_chars", -1))
+                            actual_tok_cap = retrieval.get("limit_tokens")
+                            if multi_hop and ver == "0.3.0":
+                                if not (1 <= actual_char_cap <= requested_limit):
+                                    raise ValueError("multi-hop char sub-budget out of range")
+                                if requested_tok is not None and wire_tokens:
+                                    if type(actual_tok_cap) is not int or not (1 <= actual_tok_cap <= requested_tok) or retrieval.get("tokenizer") != tokenizer:
+                                        raise ValueError("multi-hop token sub-budget out of range")
+                                validate_retrieval(
+                                    retrieval,
+                                    actual_char_cap,
+                                    limit_tokens=actual_tok_cap if (requested_tok is not None and wire_tokens) else None,
+                                    tokenizer=tokenizer,
+                                )
+                            else:
+                                validate_retrieval(
+                                    retrieval,
+                                    requested_limit,
+                                    limit_tokens=requested_tok if wire_tokens else None,
+                                    tokenizer=tokenizer,
+                                )
+                                if retrieval.get("limit_chars") != requested_limit:
+                                    raise ValueError("memory budget mismatch")
+                                if requested_tok is not None and wire_tokens and (
+                                    retrieval.get("limit_tokens") != requested_tok or retrieval.get("tokenizer") != tokenizer
+                                ):
+                                    raise ValueError("memory token budget mismatch")
                         except Exception:
                             errors.append(f"{arm}: invalid retrieval/budget evidence")
                 costs = op.get("costs")
                 if costs is not None:
                     if op.get("cost_scope") != "cumulative_run":
                         errors.append(f"{arm}: cost snapshot lacks cumulative_run scope")
-                    if not isinstance(costs, dict) or type(costs.get("accounting_complete")) is not bool or not isinstance(costs.get("receipts"), list) or not isinstance(costs.get("unreported_stages"), list):
+                    if (
+                        not isinstance(costs, dict)
+                        or type(costs.get("accounting_complete")) is not bool
+                        or not isinstance(costs.get("receipts"), list)
+                        or not isinstance(costs.get("unreported_stages"), list)
+                    ):
                         errors.append(f"{arm}: invalid CostSummary")
-            cost_ids = backend_ids if report.get("report_version") == REPORT_VERSION else backend_ids[-1:]
+            cost_ids = backend_ids if ver in {"0.2.1", REPORT_VERSION} else backend_ids[-1:]
             if run.get("costs") != _episode_costs(operations, cost_ids):
                 errors.append(f"{arm}: cumulative costs must use the last snapshot of each backend session once")
     return {"valid": not errors, "verification_level": "backend_contract_and_full_child_scores", "errors": errors}
@@ -287,6 +564,7 @@ def run_backend_benchmark(
         "budget_tokenizer", "structured_output_mode", "parse_retries",
         "observe_decisions", "observe_decision_types", "maintenance_decisions",
         "attention_gated_observe", "memory_tools_max_hops",
+        "retrieval_top_k", "structured_top_k", "structured_salient_k",
     }
     if unsupported:
         raise ValueError(f"backend comparison requires a common budget, unsupported agent fields: {sorted(unsupported)}")
@@ -297,81 +575,124 @@ def run_backend_benchmark(
     profile = load_json(paths["profile"])
     iso_policy = session_isolation_policy(profile)
     settings = cfg.get("execution") or {}
+    baseline_arms = resolve_baseline_arms(settings)
+    arms = (*baseline_arms, "candidate")
     repetitions = int(settings.get("repetitions", 1))
     if repetitions < 1:
         raise ValueError("at least one repetition is required")
     templates, planned_instances = backend_episode_plan(cfg, paths)
+    pressure = _backend_memory_pressure(cfg, templates)
+    if settings.get("purpose") in {"pilot", "full"} or "min_memory_pressure" in settings:
+        require_memory_pressure(
+            {
+                "calibration": {
+                    "purpose": settings.get("purpose", "full"),
+                    "min_memory_pressure": float(settings.get("min_memory_pressure", 1.0)),
+                }
+            },
+            pressure,
+        )
+
     factory = candidate_factory or backend_factory(cfg["memory_backend"])
-    descriptor = check_backend_descriptor(factory().describe())
+    probe_backend = factory()
+    try:
+        descriptor = check_backend_descriptor(probe_backend.describe())
+    finally:
+        try:
+            probe_backend.close()
+        except Exception:
+            pass
+
     def null_backend():
         return NullMemoryBackend(protocol_version=descriptor["protocol"], capabilities=descriptor["capabilities"])
+
     if iso_policy == "persisted_state":
         if descriptor["protocol"] != PROTOCOL_V2 or (descriptor.get("capabilities") or {}).get("persisted_state") is not True:
             raise ValueError("persisted_state session isolation requires mib-memory-backend/0.2 with capabilities.persisted_state=true")
     lock = build_backend_lock(cfg, paths, descriptor, episode_plan=(templates, planned_instances))
     schema = load_json(paths["scenario_schema"])
-    # This is a development experiment until fixed-model empirical admission is complete.
+    # Development/Track-A comparison report; official admission remains gated.
     profile = {**profile, "track": "memory_system", "official": False}
     system = load_prompt(paths["system_prompt"])
     policy = load_prompt(paths["reasoning_policy"])
     owned = model_client is None
-    recorders = {arm: InvocationRecorder() for arm in CONDITIONS}
-    all_runs = {arm: [] for arm in CONDITIONS}
-    backends = {arm: [] for arm in CONDITIONS}
+    recorders = {arm: InvocationRecorder() for arm in arms}
+    all_runs: dict[str, list[dict[str, Any]]] = {arm: [] for arm in arms}
+    backends: dict[str, list[dict[str, Any]]] = {"B0": [], "candidate": []}
     descriptors = {
         arm: {
-            "protocol": "mib-agent/0.1",
+            "protocol": AGENT_PROTOCOL_V2,
             "implementation": {"name": f"MIB Same-Model Agent {arm}", "version": __version__, "vendor": "MIB"},
             "track_support": ["memory_system"],
-            "extensions": {"mib.backend": descriptor if arm == "candidate" else null_backend().describe()},
+            **(
+                {"extensions": {"mib.backend": descriptor if arm == "candidate" else null_backend().describe()}}
+                if arm in {"B0", "candidate"} else {}
+            ),
         }
-        for arm in CONDITIONS
+        for arm in arms
     }
     schedule = []
     seeds = settings.get("instance_seeds", [101])
-    # Both fixed wrappers forward maintenance to their backends.
     include_interventions, skip_kinds = intervention_schedule(profile, {"capabilities": {"maintenance": True}})
     units = []
     index = 0
     for scenario in planned_instances:
-        inst = scenario.get('instantiation') or {}
-        seed = inst.get('seed', seeds[0])
+        inst = scenario.get("instantiation") or {}
+        seed = inst.get("seed", seeds[0])
         validation = validate_scenario(scenario, schema)
         if not validation.valid:
             raise ValueError(f"invalid scenario: {validation.errors}")
         for rep in range(repetitions):
-            order = CONDITIONS if index % 2 == 0 else tuple(reversed(CONDITIONS))
-            sched_row = {"scenario_instance_id": instance_key(scenario), "template_id": inst.get('template_id', scenario['id']), "seed": seed, "repetition": rep, "order": list(order)}
+            order = _arm_order(arms, index)
+            sched_row = {
+                "scenario_instance_id": instance_key(scenario),
+                "template_id": inst.get("template_id", scenario["id"]),
+                "seed": seed,
+                "repetition": rep,
+                "order": list(order),
+            }
             schedule.append(sched_row)
             units.append((scenario, seed, rep, list(order)))
             index += 1
 
+    common_memory_cfg = {k: v for k, v in agent_cfg.items() if k not in {"system_prompt", "reasoning_policy"}}
+
+    def _make_arm_agent(active_arm: str, model_obj: Any, rec: InvocationRecorder) -> SameModelAgent:
+        if active_arm in {"B0", "candidate"}:
+            backend = null_backend() if active_arm == "B0" else factory()
+            if active_arm == "candidate":
+                backend.expected_descriptor_digest = digest(descriptor)
+            cond = "B0" if active_arm == "B0" else "MIB_BACKEND_CANDIDATE"
+        else:
+            backend = None
+            cond = active_arm
+        return SameModelAgent(
+            condition=cond,
+            model_client=model_obj,
+            system_prompt=system,
+            reasoning_policy=policy,
+            model_parameters=copy.deepcopy(cfg["model"].get("parameters", {})),
+            recorder=rec,
+            memory_backend=backend,
+            memory_config=common_memory_cfg,
+            seed_policy=lock["model"]["seed_policy"],
+            seed_base=lock["model"]["seed_base"],
+            empirical_eligible=not isinstance(model_obj, DeterministicStubModelClient),
+        )
+
     def _run_unit(item):
         scenario, seed, rep, order = item
-        unit_recs = {arm: InvocationRecorder() for arm in CONDITIONS}
-        unit_runs = {arm: [] for arm in CONDITIONS}
-        unit_backends = {arm: [] for arm in CONDITIONS}
+        unit_recs = {arm: InvocationRecorder() for arm in arms}
+        unit_runs: dict[str, list[dict[str, Any]]] = {arm: [] for arm in arms}
+        unit_backends: dict[str, list[dict[str, Any]]] = {"B0": [], "candidate": []}
         for arm in order:
-            made = []
+            made: list[SameModelAgent] = []
+
             def make_agent(active_arm=arm):
-                backend = null_backend() if active_arm == "B0" else factory()
-                if active_arm == "candidate":
-                    backend.expected_descriptor_digest = digest(descriptor)
-                a = SameModelAgent(
-                    condition=active_arm if active_arm == "B0" else "MIB_BACKEND_CANDIDATE",
-                    model_client=model,
-                    system_prompt=system,
-                    reasoning_policy=policy,
-                    model_parameters=copy.deepcopy(cfg["model"].get("parameters", {})),
-                    recorder=unit_recs[active_arm],
-                    memory_backend=backend,
-                    memory_config={k: v for k, v in agent_cfg.items() if k not in {"system_prompt", "reasoning_policy"}},
-                    seed_policy=lock["model"]["seed_policy"],
-                    seed_base=lock["model"]["seed_base"],
-                    empirical_eligible=not isinstance(model, DeterministicStubModelClient),
-                )
+                a = _make_arm_agent(active_arm, model, unit_recs[active_arm])
                 made.append(a)
                 return a
+
             runs = run_scenario(
                 scenario=scenario,
                 agent_factory=make_agent,
@@ -389,33 +710,39 @@ def run_backend_benchmark(
                 usage = _business_usage(c for c in unit_recs[arm].rows if c.get("agent_run_id") == run["run_id"])
                 if usage:
                     run["usage"] = usage
-                group = by_run_id.get(run["run_id"], [])
-                operations = [op for a in group for op in copy.deepcopy(a.backend.operations)]
-                backend_ids = [a.backend.run_id for a in group if a.backend.run_id is not None]
-                entry: dict[str, Any] = {
-                    "agent_run_id": run["run_id"],
-                    "backend_run_id": backend_ids[0] if backend_ids else None,
-                    "operations": operations,
-                    "cost_scope": "cumulative_run",
-                    "costs": _episode_costs(operations, backend_ids),
-                }
-                if len(backend_ids) > 1:
-                    entry["backend_run_ids"] = backend_ids
-                unit_backends[arm].append(entry)
+                if arm in {"B0", "candidate"}:
+                    group = by_run_id.get(run["run_id"], [])
+                    operations = [op for a in group for op in copy.deepcopy(a.backend.operations)]
+                    backend_ids = [a.backend.run_id for a in group if a.backend.run_id is not None]
+                    entry: dict[str, Any] = {
+                        "agent_run_id": run["run_id"],
+                        "backend_run_id": backend_ids[0] if backend_ids else None,
+                        "operations": operations,
+                        "cost_scope": "cumulative_run",
+                        "costs": _episode_costs(operations, backend_ids),
+                    }
+                    if len(backend_ids) > 1:
+                        entry["backend_run_ids"] = backend_ids
+                    unit_backends[arm].append(entry)
         return {
             "runs": unit_runs,
             "backends": unit_backends,
-            "rows": {arm: unit_recs[arm].rows for arm in CONDITIONS},
-            "memory": {arm: unit_recs[arm].memory_selection for arm in CONDITIONS},
+            "rows": {arm: unit_recs[arm].rows for arm in arms},
+            "memory": {arm: unit_recs[arm].memory_selection for arm in arms},
         }
 
+    transfer_payload: dict[str, Any] | None = None
     model = model_client or build_model_client(cfg["model"])
     try:
         lock.pop("digest")
         lock["business_model_identity"] = copy.deepcopy(model.identity())
-        lock["decoding_fingerprint"] = hashlib.sha256(json.dumps(
-            {k: v for k, v in sorted(cfg["model"].get("parameters", {}).items()) if k != "seed"},
-            sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        lock["decoding_fingerprint"] = hashlib.sha256(
+            json.dumps(
+                {k: v for k, v in sorted(cfg["model"].get("parameters", {}).items()) if k != "seed"},
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode()
+        ).hexdigest()
         lock["digest"] = digest(lock)
         store = None
         if checkpoint_prefix is not None:
@@ -428,19 +755,26 @@ def run_backend_benchmark(
         if owned:
             preflight = _preflight_statelessness(cfg["model"], system)
         else:
-            # Test clients are explicitly injected, but never exempt from the
-            # consistency check used by the executable harness.
             parameters = copy.deepcopy(cfg["model"].get("parameters", {}))
             parameters.setdefault("seed", 1900819)
             answers = []
             try:
                 for index, letter in enumerate(("A", "B", "A")):
-                    out = model_client.complete(messages=[{"role": "system", "content": system},
-                        {"role": "user", "content": "Statelessness check. Return exactly " + letter}],
-                        parameters=parameters, request_id=f"preflight-test-{index}")
+                    out = model_client.complete(
+                        messages=[
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": "Statelessness check. Return exactly " + letter},
+                        ],
+                        parameters=parameters,
+                        request_id=f"preflight-test-{index}",
+                    )
                     answers.append(out.text.strip())
-                preflight = {"passed": answers[0] == answers[2], "first_a_digest": digest(answers[0]),
-                             "second_a_digest": digest(answers[2]), "injected_engineering_client": True}
+                preflight = {
+                    "passed": answers[0] == answers[2],
+                    "first_a_digest": digest(answers[0]),
+                    "second_a_digest": digest(answers[2]),
+                    "injected_engineering_client": True,
+                }
             except Exception as exc:
                 preflight = {"passed": False, "error": repr(exc), "injected_engineering_client": True}
         unit_outputs = execute_units(
@@ -451,27 +785,95 @@ def run_backend_benchmark(
             checkpoint=store,
         )
         for out in unit_outputs:
-            for arm in CONDITIONS:
+            for arm in arms:
                 all_runs[arm].extend(out["runs"][arm])
-                backends[arm].extend(out["backends"][arm])
                 recorders[arm].extend(out["rows"][arm], out["memory"][arm])
+            for b_arm in ("B0", "candidate"):
+                backends[b_arm].extend(out["backends"][b_arm])
+
+        transfer_cfg = settings.get("transfer_diagnostics") or {}
+        if transfer_cfg.get("enabled"):
+            has_ao = descriptor.get("capabilities", {}).get("artifact_introspection") is True
+            default_cells = ("B", "OA", "OO", "AO") if has_ao else ("B", "OA", "OO")
+            cells = tuple(transfer_cfg.get("cells") or default_cells)
+            eligible = eligible_transfer_templates(templates)
+            diag_runs: list[dict[str, Any]] = []
+            diag_rec = InvocationRecorder()
+            for scenario in planned_instances:
+                inst = scenario.get("instantiation") or {}
+                seed = inst.get("seed", seeds[0])
+                for rep in range(repetitions):
+                    diag_runs.extend(
+                        run_transfer_matrix(
+                            scenario=scenario,
+                            agent_factory=lambda: _make_arm_agent("candidate", model, diag_rec),
+                            repetition=rep,
+                            agent_seed=f"backend:{seed}:{rep}",
+                            cells=cells,
+                        )
+                    )
+            aa_runs = [r for r in all_runs["candidate"] if r["condition"] == "full"]
+            body = build_transfer_diagnostics(
+                templates=eligible,
+                runs=aa_runs,
+                diagnostic_runs=diag_runs,
+                epsilon=float(transfer_cfg.get("epsilon", DEFAULT_EPSILON)),
+                bootstrap_resamples=int(transfer_cfg.get("bootstrap_resamples", 0)),
+                bootstrap_seed=settings.get("bootstrap_seed", "mib-backend-0.3"),
+            )
+            transfer_payload = {
+                "enabled": True,
+                "cells": list(cells),
+                "formation_efficiency_available": has_ao and "AO" in cells,
+                "eligible_template_count": len(eligible),
+                "result": body,
+            }
     finally:
         if owned:
             model.close()
-    reports = {arm: build_pack_report(templates=templates, instances=planned_instances, all_runs=all_runs[arm], profile=profile,
-                agent_descriptor=descriptors[arm]) for arm in CONDITIONS}
-    calls = {arm: recorders[arm].rows for arm in CONDITIONS}
-    result = {"kind": "MIBMemoryBackendReport", "report_version": REPORT_VERSION, "runner_version": __version__,
-        "experiment_lock": lock, "reports": reports, "schedule": schedule,
-        "business_calls": calls, "business_telemetry": {arm: recorders[arm].summary() for arm in CONDITIONS},
-        "backend_runs": backends, "preflight": preflight,
+    reports = {
+        arm: build_pack_report(
+            templates=templates,
+            instances=planned_instances,
+            all_runs=all_runs[arm],
+            profile=profile,
+            agent_descriptor=descriptors[arm],
+        )
+        for arm in arms
+    }
+    calls = {arm: recorders[arm].rows for arm in arms}
+    paired_comparisons = _build_paired_comparisons(
+        reports,
+        baseline_arms,
+        bootstrap_resamples=int(settings.get("bootstrap_resamples", 0)),
+        bootstrap_seed=settings.get("bootstrap_seed", "mib-backend-0.3"),
+    )
+    result: dict[str, Any] = {
+        "kind": "MIBMemoryBackendReport",
+        "report_version": REPORT_VERSION,
+        "runner_version": __version__,
+        "experiment_lock": lock,
+        "reports": reports,
+        "paired_comparisons": paired_comparisons,
+        "memory_pressure": pressure,
+        "schedule": schedule,
+        "business_calls": calls,
+        "business_telemetry": {arm: recorders[arm].summary() for arm in arms},
+        "backend_runs": backends,
+        "preflight": preflight,
         "fairness_audit": fairness_from_evidence(lock, calls, reports, preflight),
-        "accounting_complete": False, "total_cost": None,
+        "accounting_complete": False,
+        "total_cost": None,
         "empirical_admission": False,
-        "limitations": ["Development pipeline evidence; no official release admission or empirical memory superiority is claimed.",
-            "Only the business agent/model/prompt/tools/sampling/budgets are shared. Brain may use additional Formation, Recall and Maintenance models.",
+        "limitations": [
+            "Development pipeline evidence; no official release admission or empirical memory superiority is claimed.",
+            "Only the business agent/model/prompt/tools/sampling/budgets are shared. Backends may use internal Formation, Recall and Maintenance models.",
             "Recall items are summarized context with receipt identifiers, not source-element citations.",
-            "Backend costs are cumulative snapshots per run. Provider retries, pricing and unreported stages keep total cost unknown."]}
+            "Backend costs are cumulative snapshots per run. Provider retries, pricing and unreported stages keep total cost unknown.",
+        ],
+    }
+    if transfer_payload is not None:
+        result["transfer_diagnostics"] = transfer_payload
     result["evidence_digest"] = digest({"calls": calls, "backends": backends})
     return result
 

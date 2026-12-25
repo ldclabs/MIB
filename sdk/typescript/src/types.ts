@@ -1,4 +1,4 @@
-/** Core protocol types for mib-agent/0.1 and mib-memory-backend/0.2. */
+/** Core protocol types for mib-agent/0.1 & 0.2 and mib-memory-backend/0.1 & 0.2. */
 
 export interface Observation {
   observation_id: string;
@@ -46,7 +46,7 @@ export interface ReminderEmission {
 }
 
 export interface AgentDescriptor {
-  protocol: "mib-agent/0.1";
+  protocol: "mib-agent/0.1" | "mib-agent/0.2";
   implementation: { name: string; version: string; vendor?: string };
   track_support: Array<"memory_system" | "integrated_agent" | "diagnostics">;
   capabilities: {
@@ -60,8 +60,9 @@ export interface AgentDescriptor {
     spontaneous_emissions: boolean;
     maintenance: boolean;
     session_boundary: boolean;
+    persisted_state?: boolean;
   };
-  state?: { run_isolation: string; request_idempotency: boolean };
+  state?: { run_isolation: string; observe_visibility?: string; request_idempotency: boolean };
   extensions?: Record<string, unknown>;
 }
 
@@ -74,6 +75,13 @@ export interface CostSummary {
 export interface MemoryItem {
   id: string;
   content: string;
+}
+
+export interface MemoryArtifact {
+  artifact_id: string;
+  artifact_type: string;
+  content: string;
+  metadata?: Record<string, unknown>;
 }
 
 export interface MemoryBackendDescriptor {
@@ -90,47 +98,21 @@ export interface MemoryBackendDescriptor {
     expand?: boolean;
     persisted_state?: boolean;
     token_budget?: boolean;
+    artifact_introspection?: boolean;
   };
   identity: Record<string, unknown>;
 }
 
-export interface ProtocolEnvelope<T = Record<string, unknown>> {
-  mib: string;
+export interface ProtocolEnvelope {
+  mib: "0.1" | "0.2";
   protocol: string;
-  run_id: string;
-  request_id: string;
+  run_id?: string;
+  request_id?: string;
   operation?: string;
   virtual_time?: string | null;
   status?: "ok" | "error";
-  body?: T;
-  error?: { code: string; message: string };
-}
-
-export function structuredAnswer(
-  value: string | null,
-  status: StructuredAnswer["status"] = "known",
-  confidence?: number | null
-): AgentOutput {
-  const payload: StructuredAnswer = { value, status };
-  if (confidence !== undefined && confidence !== null) {
-    payload.confidence = confidence;
-  }
-  return { type: "structured", value: payload };
-}
-
-export function reminderEmission(
-  recipient: string,
-  topic: string,
-  opts?: { commitmentId?: string; commitmentRef?: string; content?: string }
-): ReminderEmission {
-  return {
-    type: "reminder",
-    ...(opts?.content ? { content: opts.content } : {}),
-    payload: {
-      recipient,
-      topic,
-      ...(opts?.commitmentId ? { commitment_id: opts.commitmentId } : {}),
-      ...(opts?.commitmentRef ? { commitment_ref: opts.commitmentRef } : {}),
-    },
-  };
+  body?: Record<string, unknown>;
+  error?: { code: string; message: string; retryable?: boolean };
+  usage?: Record<string, number>;
+  extensions?: Record<string, unknown>;
 }

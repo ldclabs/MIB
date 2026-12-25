@@ -9,7 +9,7 @@ from mib_runner.agents import GrammarOnlyAgent, RecoverOnlyAgent, StructuredMemo
 from mib_runner.benchmark import run_generated_pack
 from mib_runner.report import verify_score, validate_report
 from mib_runner.same_model_calibration import load_experiment, load_experiment_templates, estimate_experiment
-from mib_runner.util import runner_source_digest
+from mib_runner.util import measurement_kernel_digest, runner_source_digest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,7 +42,11 @@ def main():
                           ('MIB-Core-0.2-Expanded-Dev', StructuredMemoryAgent), ('MIB-Core-0.2-Expanded-Dev', GrammarOnlyAgent),
                           ('MIB-Core-0.2-Expanded-Dev', RecoverOnlyAgent),
                           ('MIB-Core-0.2-Session-Dev', StructuredMemoryAgent),
-                          ('MIB-Mechanism-Challenges-0.1-Dev', StructuredMemoryAgent), ('MIB-Mechanism-Challenges-0.1-Dev', RecoverOnlyAgent)]:
+                          ('MIB-Mechanism-Challenges-0.1-Dev', StructuredMemoryAgent), ('MIB-Mechanism-Challenges-0.1-Dev', RecoverOnlyAgent),
+                          ('MIB-Core-0.3-NextGen-Dev', StructuredMemoryAgent), ('MIB-Core-0.3-NextGen-Dev', GrammarOnlyAgent),
+                          ('MIB-Core-0.3-NextGen-Dev', RecoverOnlyAgent),
+                          ('MIB-Core-0.3-Session-Budgeted-Dev', StructuredMemoryAgent), ('MIB-Core-0.3-Session-Budgeted-Dev', GrammarOnlyAgent),
+                          ('MIB-Core-0.3-Session-Budgeted-Dev', RecoverOnlyAgent)]:
         profile = json.loads((ROOT / 'profiles' / (name + '.json')).read_text())
         report, summary = run_generated_pack(profile=profile, agent_factory=factory, schema=schema,
             repetitions=profile['repetitions'], bootstrap_resamples=200)
@@ -70,6 +74,7 @@ def main():
         print(json.dumps(row), flush=True)
     cfg, paths = load_experiment(ROOT / 'examples/same-model/same-model-generated.pilot.json')
     evidence = {'implementation': __version__, 'measurement_revision': MEASUREMENT_REVISION,
+        'measurement_kernel_digest': measurement_kernel_digest(),
         'runner_source_digest': runner_source_digest(), 'empirical': False, 'release_eligible': False,
         'results': results, 'pilot_estimate': estimate_experiment(cfg, load_experiment_templates(paths))}
     (output / 'validation.json').write_text(json.dumps(evidence, indent=2) + '\n')

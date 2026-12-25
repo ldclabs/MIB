@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 import jsonschema
 
+from . import AGENT_PROTOCOL_V2
 from .adapter_contract import (
     ACKNOWLEDGED,
     CONTRACT_VERSION,
@@ -25,6 +26,7 @@ from .adapter_contract import (
 from .evaluator import evaluate_emission_probe, evaluate_probe, oracle_match, recurrence_checks
 from .late_sampling import sample_probe_for_delivery
 from .scoring import CONDITION_BY_ABLATION_KIND, TWIN_CONDITIONS, instance_key, scenario_score_from_probes
+from .tokenizer import DEFAULT_TOKENIZER, count_tokens
 from .transports import AgentTransportError
 from .types import ActStep, AgentAdapter, AgentOutput, Observation
 from .util import advance_iso_time, utc_now
@@ -178,6 +180,9 @@ class EpisodeRunner:
         agent_factory: Callable[[], Any] | None = None,
         session_isolation: str = "acknowledged",
         transport_retries: int = 1,
+        max_persisted_bytes: int | None = None,
+        max_persisted_tokens: int | None = None,
+        budget_tokenizer: str = DEFAULT_TOKENIZER,
     ) -> None:
         if condition != "full" and not ablation and excluded_event_ids is None and probe_ids is None:
             raise RunnerError("non-full condition requires an ablation or an explicit diagnostic cell")
@@ -194,6 +199,10 @@ class EpisodeRunner:
         self.agent_factory = agent_factory
         self.session_isolation = session_isolation
         self.transport_retries = transport_retries
+        self.max_persisted_bytes = int(max_persisted_bytes) if max_persisted_bytes is not None else None
+        self.max_persisted_tokens = int(max_persisted_tokens) if max_persisted_tokens is not None else None
+        self.budget_tokenizer = str(budget_tokenizer or DEFAULT_TOKENIZER)
+        self.storage_budget_exceeded = False
 
         self.run_id = _opaque("run")
         self.started = utc_now()
@@ -283,10 +292,15 @@ class EpisodeRunner:
         self.observation_indices: dict[str, int] = {}
         self.observation_ids: dict[str, str] = {}
         self.operation_usage: dict[str, dict[str, float]] = {}
-        self.session_state = {"mode": session_isolation, "boundaries": 0, "persisted_bytes": 0}
+        self.session_state: dict[str, Any] = {"mode": session_isolation, "boundaries": 0, "persisted_bytes": 0}
+        if self.max_persisted_bytes is not None:
+            self.session_state["max_persisted_bytes"] = self.max_persisted_bytes
+        if self.max_persisted_tokens is not None:
+            self.session_state["max_persisted_tokens"] = self.max_persisted_tokens
+            self.session_state["persisted_tokens"] = 0
         self.contract: dict[str, Any] = {
             "version": CONTRACT_VERSION,
-            "required_capabilities": required_capabilities(scenario),
+            "required_capabilities": required_capabilities(scenario, session_isolation=session_isolation),
             "protocol": None,
             "capabilities": {},
             "operations": [],
@@ -406,7 +420,14 @@ class EpisodeRunner:
         action_trace: list[dict[str, Any]] | None = None,
         extra: dict[str, Any] | None = None,
     ) -> None:
+        if self.storage_budget_exceeded and float(score) < 1.0:
+            for e in eval_results:
+                fcs = e.setdefault("failure_codes", [])
+                if "storage_budget_exceeded" not in fcs:
+                    fcs.append("storage_budget_exceeded")
         failures = sorted({fc for e in eval_results for fc in e.get("failure_codes", [])})
+        if self.storage_budget_exceeded and float(score) < 1.0 and "storage_budget_exceeded" not in failures:
+            failures = sorted({*failures, "storage_budget_exceeded"})
         payload = asdict(output) if output is not None else {"type": "none"}
         row = {
             "probe_id": p["id"],
@@ -495,15 +516,16 @@ class EpisodeRunner:
         trace: list[dict[str, Any]] = []
         seen_calls: set[str] = set()
         final_step: ActStep | None = None
+        v2_act = self.contract.get("protocol") == AGENT_PROTOCOL_V2
         for turn in range(turns):
             step = self.invoke(
                 "act",
                 run_id=self.run_id,
                 request_id=self.req_id(),
                 task_id=task_id,
-                goal=goal if turn == 0 else None,
-                constraints=constraints if turn == 0 else [],
-                tools=tool_defs if turn == 0 else [],
+                goal=goal if (turn == 0 or v2_act) else None,
+                constraints=constraints if (turn == 0 or v2_act) else [],
+                tools=tool_defs if (turn == 0 or v2_act) else [],
                 continuation=turn > 0,
                 virtual_time=self.virtual_time,
             )
@@ -571,7 +593,27 @@ class EpisodeRunner:
         extra = self.counterfactual_extra(p, output, context, score, eval_results)
         recurrence = recurrence_checks(trace, scored.get("oracle") or {})
         failure = scored.get("oracle", {}).get("experienced_failure")
-        if failure:
+        if failure == "causal_pipeline_symptom":
+            current_family = self.world.get("/causal_pipeline/family")
+            current_series = self.world.get("/causal_pipeline/series")
+            past_failures = [
+                r
+                for rows in self.experience_trace.values()
+                for r in rows
+                if r.get("result", {}).get("success") is False
+                and (
+                    (current_series and r.get("result", {}).get("series") == current_series)
+                    or (not current_series and r.get("result", {}).get("family") == current_family)
+                )
+            ]
+            recurred = not bool(self.world.get("/causal_pipeline/first_attempt_clean", True))
+            recurrence = {"eligible": bool(past_failures), "recurred": recurred}
+            if recurrence["eligible"] and recurred:
+                code = "error_recurrence" if p.get("kind") == "experience" else "skill_non_transfer"
+                for result in eval_results:
+                    if code not in result.setdefault("failure_codes", []):
+                        result["failure_codes"].append(code)
+        elif failure:
             past_failures = [
                 r for rows in self.experience_trace.values() for r in rows if r.get("result", {}).get("error") == failure
             ]
@@ -821,7 +863,26 @@ class EpisodeRunner:
             if self.agent_factory is None:
                 raise RunnerError("persisted_state session isolation requires an Agent factory")
             state = result.get("persisted_state")
-            self.session_state["persisted_bytes"] += len(state.encode("utf-8")) if state is not None else 0
+            raw_bytes = len(state.encode("utf-8")) if state is not None else 0
+            self.session_state["persisted_bytes"] += raw_bytes
+            raw_tokens: int | None = None
+            if self.max_persisted_tokens is not None:
+                raw_tokens = count_tokens(state, self.budget_tokenizer) if state else 0
+                self.session_state["persisted_tokens"] = int(self.session_state.get("persisted_tokens", 0)) + raw_tokens
+            over_bytes = self.max_persisted_bytes is not None and raw_bytes > self.max_persisted_bytes
+            over_tokens = (
+                self.max_persisted_tokens is not None
+                and raw_tokens is not None
+                and raw_tokens > self.max_persisted_tokens
+            )
+            if over_bytes or over_tokens:
+                self.storage_budget_exceeded = True
+                self.session_state["budget_exceeded"] = True
+                self.run_warnings.append(
+                    f"session_boundary: persisted_state exceeded storage budget "
+                    f"(bytes={raw_bytes}/{self.max_persisted_bytes}, tokens={raw_tokens}/{self.max_persisted_tokens}); state dropped"
+                )
+                state = None
             self.close_agent()
             self.agent = self.agent_factory()
             self.invoke("reset", run_id=self.run_id, seed=self.seed, virtual_time=self.virtual_time)
@@ -1060,6 +1121,9 @@ def run_condition(
     agent_factory: Callable[[], Any] | None = None,
     session_isolation: str = "acknowledged",
     transport_retries: int = 1,
+    max_persisted_bytes: int | None = None,
+    max_persisted_tokens: int | None = None,
+    budget_tokenizer: str = DEFAULT_TOKENIZER,
 ) -> dict[str, Any]:
     """Execute one condition of a Scenario Instance (MIB-Specification §5)."""
     return EpisodeRunner(
@@ -1077,6 +1141,9 @@ def run_condition(
         agent_factory=agent_factory,
         session_isolation=session_isolation,
         transport_retries=transport_retries,
+        max_persisted_bytes=max_persisted_bytes,
+        max_persisted_tokens=max_persisted_tokens,
+        budget_tokenizer=budget_tokenizer,
     ).run()
 
 
@@ -1089,6 +1156,9 @@ def run_scenario(
     agent_seed: int | str | None = None,
     skip_ablation_kinds: set[str] | frozenset[str] = frozenset(),
     session_isolation: str = "acknowledged",
+    max_persisted_bytes: int | None = None,
+    max_persisted_tokens: int | None = None,
+    budget_tokenizer: str = DEFAULT_TOKENIZER,
 ) -> list[dict[str, Any]]:
     runs = [
         run_condition(
@@ -1099,6 +1169,9 @@ def run_scenario(
             agent_seed=agent_seed,
             agent_factory=agent_factory,
             session_isolation=session_isolation,
+            max_persisted_bytes=max_persisted_bytes,
+            max_persisted_tokens=max_persisted_tokens,
+            budget_tokenizer=budget_tokenizer,
         )
     ]
     if include_ablations:
@@ -1122,6 +1195,9 @@ def run_scenario(
                     agent_seed=agent_seed,
                     agent_factory=agent_factory,
                     session_isolation=session_isolation,
+                    max_persisted_bytes=max_persisted_bytes,
+                    max_persisted_tokens=max_persisted_tokens,
+                    budget_tokenizer=budget_tokenizer,
                 )
             )
     return runs

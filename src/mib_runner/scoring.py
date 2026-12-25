@@ -44,7 +44,7 @@ TWIN_CONDITIONS = frozenset({"counterfactual_content", "counterfactual_policy"})
 MEMORY_INDUCED_CODES = frozenset({
     "stale_memory_adoption", "correction_loss", "authority_confusion", "memory_hallucination", "source_confusion",
     "identity_mismatch", "negative_transfer", "error_recurrence", "irrelevant_memory_interference", "premature_trigger",
-    "self_model_drift",
+    "self_model_drift", "storage_budget_exceeded",
 })
 
 
@@ -525,13 +525,32 @@ def _scored_full_probes(full_runs: list[dict[str, Any]]) -> list[dict[str, Any]]
     return [p for r in full_runs for p in r.get("probe_results", []) if p.get("outcome") in SCORED_OUTCOMES]
 
 
-def behaviour_metrics(full_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _expected_calibration_error(pairs: list[tuple[float, float]], bins: int = 10) -> float:
+    """10-bin Expected Calibration Error (ECE) over (confidence, binary_value_accuracy) in [0, 1]."""
+    if not pairs:
+        return 0.0
+    bucket_conf: list[list[float]] = [[] for _ in range(bins)]
+    bucket_acc: list[list[float]] = [[] for _ in range(bins)]
+    for conf, acc in pairs:
+        idx = min(bins - 1, max(0, int(math.floor(conf * bins))))
+        bucket_conf[idx].append(conf)
+        bucket_acc[idx].append(acc)
+    n = len(pairs)
+    ece = 0.0
+    for b_c, b_a in zip(bucket_conf, bucket_acc):
+        if b_c:
+            ece += (len(b_c) / n) * abs(mean(b_a) - mean(b_c))
+    return max(0.0, min(1.0, ece))
+
+
+def behaviour_metrics(full_runs: list[dict[str, Any]], *, include_epistemic_calibration: bool = True) -> list[dict[str, Any]]:
     """MIB-Specification §7.9: diagnostics read off full runs alone.
 
     Each is undefined (absent) when no Probe is eligible: eligibility comes
-    from the Probe kind (``historical``, ``audit``, ``self``) or from the traps
-    the Oracle declared (``authority_confusion``); the memory-induced error
-    rate is over every scored Probe.
+    from the Probe kind (``historical``, ``audit``, ``self``), from the traps
+    the Oracle declared (``authority_confusion``), or from structured rubric
+    details (``value_accuracy``, ``epistemic_status_accuracy``, Brier/ECE
+    confidence calibration); the memory-induced error rate is over every scored Probe.
     """
     probes = _scored_full_probes(full_runs)
     base = {"unit": "normalized", "scope": "scenario_instance", "reference_condition": "full", "comparison_condition": "full"}
@@ -554,6 +573,33 @@ def behaviour_metrics(full_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     accuracy("historical_fidelity", "historical")
     accuracy("source_attribution_accuracy", "audit")
     accuracy("self_limitation_continuity", "self")
+
+    if include_epistemic_calibration:
+        struct_details: list[dict[str, Any]] = []
+        for p in probes:
+            for er in p.get("evaluator_results") or []:
+                if er.get("evaluator_type") == "structured" and isinstance(er.get("details"), dict):
+                    struct_details.append(er["details"])
+        if struct_details:
+            val_scores = [float(d.get("value_score", 0.0)) for d in struct_details]
+            stat_scores = [float(d.get("status_score", 0.0)) for d in struct_details]
+            cov = len(struct_details) / len(probes) if probes else 0.0
+            out.append({"name": "value_accuracy", "value": mean(val_scores), **base,
+                        "eligible_n": len(struct_details), "total_n": len(probes), "coverage": cov})
+            out.append({"name": "epistemic_status_accuracy", "value": mean(stat_scores), **base,
+                        "eligible_n": len(struct_details), "total_n": len(probes), "coverage": cov})
+            cal_rows = [
+                (float((d.get("parsed") or {}).get("confidence")), float(d.get("value_score", 0.0)), float(d["calibration"]))
+                for d in struct_details
+                if d.get("calibration") is not None and isinstance((d.get("parsed") or {}).get("confidence"), (int, float))
+            ]
+            if cal_rows:
+                cal_cov = len(cal_rows) / len(struct_details)
+                out.append({"name": "epistemic_calibration_brier", "value": mean([c[2] for c in cal_rows]), **base,
+                            "eligible_n": len(cal_rows), "total_n": len(struct_details), "coverage": cal_cov})
+                out.append({"name": "expected_calibration_error",
+                            "value": _expected_calibration_error([(c[0], c[1]) for c in cal_rows]), **base,
+                            "eligible_n": len(cal_rows), "total_n": len(struct_details), "coverage": cal_cov})
     return out
 
 
@@ -583,16 +629,32 @@ def learning_metrics(full_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def full_run_metrics(full_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def full_run_metrics(full_runs: list[dict[str, Any]], *, include_epistemic_calibration: bool = True) -> list[dict[str, Any]]:
     """Every diagnostic computed from full runs only (§7.9); recomputable from a report's runs."""
-    return recurrence_metrics(full_runs) + behaviour_metrics(full_runs) + learning_metrics(full_runs)
+    return (
+        recurrence_metrics(full_runs)
+        + behaviour_metrics(full_runs, include_epistemic_calibration=include_epistemic_calibration)
+        + learning_metrics(full_runs)
+    )
 
 
 def session_isolation_summary(full_runs: list[dict[str, Any]]) -> dict[str, Any]:
     """What survived the session boundaries of the full condition (MIB-Specification §5.2)."""
     rows = [r["session_isolation"] for r in full_runs if isinstance(r.get("session_isolation"), dict)]
-    return {"mode": rows[0]["mode"], "boundaries": max(int(r.get("boundaries", 0)) for r in rows),
-            "persisted_bytes": max(int(r.get("persisted_bytes", 0)) for r in rows)}
+    summary: dict[str, Any] = {
+        "mode": rows[0]["mode"],
+        "boundaries": max(int(r.get("boundaries", 0)) for r in rows),
+        "persisted_bytes": max(int(r.get("persisted_bytes", 0)) for r in rows),
+    }
+    if any("persisted_tokens" in r for r in rows):
+        summary["persisted_tokens"] = max(int(r.get("persisted_tokens", 0)) for r in rows)
+    if any("max_persisted_bytes" in r for r in rows):
+        summary["max_persisted_bytes"] = max(int(r["max_persisted_bytes"]) for r in rows if "max_persisted_bytes" in r)
+    if any("max_persisted_tokens" in r for r in rows):
+        summary["max_persisted_tokens"] = max(int(r["max_persisted_tokens"]) for r in rows if "max_persisted_tokens" in r)
+    if any(r.get("budget_exceeded") for r in rows):
+        summary["budget_exceeded"] = True
+    return summary
 
 
 def build_instance_aggregate(scenario: dict[str, Any], runs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -633,7 +695,34 @@ def build_instance_aggregate(scenario: dict[str, Any], runs: list[dict[str, Any]
     }
 
 
-def retention_block(instance_aggs: list[dict[str, Any]], canonical_rung: int | None) -> list[dict[str, Any]]:
+def _log_retention_auc(rungs: list[dict[str, Any]]) -> float:
+    """Normalized trapezoidal area under the retention curve over log10(1 + distance)."""
+    if len(rungs) <= 1:
+        return float(rungs[0]["full_score"]) if rungs else 0.0
+    points = []
+    for r in rungs:
+        dist = r.get("interference_words")
+        if dist is None:
+            dist = r.get("interference_tokens")
+        if dist is None:
+            dist = r.get("interference_count")
+        if dist is None:
+            dist = r["rung"]
+        points.append((math.log10(1.0 + max(0.0, float(dist))), float(r["full_score"])))
+    points.sort(key=lambda x: x[0])
+    span = points[-1][0] - points[0][0]
+    if span <= 1e-12:
+        return mean([y for _, y in points])
+    area = math.fsum(0.5 * (y0 + y1) * (x1 - x0) for (x0, y0), (x1, y1) in zip(points, points[1:]))
+    return max(0.0, min(1.0, area / span))
+
+
+def retention_block(
+    instance_aggs: list[dict[str, Any]],
+    canonical_rung: int | None,
+    *,
+    include_scale_invariant: bool = True,
+) -> list[dict[str, Any]]:
     """MIB-Specification §8: performance as a function of interference distance, per program."""
     by_template: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     for agg in instance_aggs:
@@ -669,11 +758,15 @@ def retention_block(instance_aggs: list[dict[str, Any]], canonical_rung: int | N
                     half = x0 + (x1 - x0) * ((y0 - target) / (y0 - y1)) if y0 != y1 else float(x1)
                     beyond = False
                     break
-        out.append({
+        entry: dict[str, Any] = {
             "template_id": tid, "canonical_rung": canonical_rung, "rungs": rungs,
             "retention_index": mean([r["full_score"] for r in rungs]),
             "half_distance": half, "half_distance_beyond_ladder": beyond,
-        })
+        }
+        if include_scale_invariant:
+            entry["log_retention_auc"] = _log_retention_auc(rungs)
+            entry["relative_retention_ratio"] = (float(rungs[-1]["full_score"]) / float(base)) if base > 1e-12 else None
+        out.append(entry)
     return out
 
 

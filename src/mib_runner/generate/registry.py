@@ -11,8 +11,18 @@ from .programs import PROGRAM_CLASSES, Program
 from .extended import EXTENDED_PROGRAM_CLASSES
 from .products import PRODUCT_PROGRAM_CLASSES
 from .challenges import CHALLENGE_PROGRAM_CLASSES
+from .nextgen import NEXTGEN_PROGRAM_CLASSES
 
-PROGRAMS: dict[str, type[Program]] = {cls.ID: cls for cls in PROGRAM_CLASSES + EXTENDED_PROGRAM_CLASSES + PRODUCT_PROGRAM_CLASSES + CHALLENGE_PROGRAM_CLASSES}
+PROGRAMS: dict[str, type[Program]] = {
+    cls.ID: cls
+    for cls in (
+        PROGRAM_CLASSES
+        + EXTENDED_PROGRAM_CLASSES
+        + PRODUCT_PROGRAM_CLASSES
+        + CHALLENGE_PROGRAM_CLASSES
+        + NEXTGEN_PROGRAM_CLASSES
+    )
+}
 
 
 class UnknownProgram(KeyError):

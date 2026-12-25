@@ -5,7 +5,10 @@ import hashlib
 import json
 from typing import Any
 
+from . import AGENT_PROTOCOL_V1, AGENT_PROTOCOL_V2
+
 CONTRACT_VERSION = "1.0.0"
+SUPPORTED_AGENT_PROTOCOLS = frozenset({AGENT_PROTOCOL_V1, AGENT_PROTOCOL_V2})
 ACKNOWLEDGED = {"reset", "observe", "maintain", "session_boundary", "restore"}
 
 
@@ -18,7 +21,7 @@ def digest(value: Any) -> str:
         separators=(",", ":")).encode()).hexdigest()
 
 
-def required_capabilities(scenario: dict[str, Any]) -> list[str]:
+def required_capabilities(scenario: dict[str, Any], *, session_isolation: str = "acknowledged") -> list[str]:
     required = set((scenario.get("requirements") or {}).get("capabilities") or [])
     required = {"runner_managed_tools" if c == "tools" else c for c in required}
     for p in scenario.get("probes", []):
@@ -35,16 +38,28 @@ def required_capabilities(scenario: dict[str, Any]) -> list[str]:
                 required.add("observe")
             if e.get("type") == "session_boundary":
                 required.add("session_boundary")
+    if session_isolation == "persisted_state" and "session_boundary" in required:
+        required.add("persisted_state")
     return sorted(required)
 
 
 def check_descriptor(descriptor: Any, required: list[str]) -> dict[str, bool]:
-    if not isinstance(descriptor, dict) or descriptor.get("protocol") != "mib-agent/0.1":
-        raise AdapterLifecycleError("describe must declare protocol mib-agent/0.1")
+    if not isinstance(descriptor, dict) or descriptor.get("protocol") not in SUPPORTED_AGENT_PROTOCOLS:
+        raise AdapterLifecycleError(f"describe must declare protocol in {sorted(SUPPORTED_AGENT_PROTOCOLS)}")
     caps = descriptor.get("capabilities")
     if not isinstance(caps, dict):
         raise AdapterLifecycleError("describe must declare capabilities")
-    missing = [c for c in required if caps.get(c) is not True]
+    proto = descriptor.get("protocol")
+    missing = []
+    for c in required:
+        if c == "persisted_state" and proto == AGENT_PROTOCOL_V1 and "persisted_state" not in caps:
+            # Legacy mib-agent/0.1 descriptors predate explicit persisted_state
+            # capability negotiation; only reject v0.1 when explicitly false.
+            if caps.get("session_boundary") is not True:
+                missing.append(c)
+            continue
+        if caps.get(c) is not True:
+            missing.append(c)
     if missing:
         raise AdapterLifecycleError(f"required capabilities not explicitly true: {missing}")
     return caps

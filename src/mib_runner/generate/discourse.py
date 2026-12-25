@@ -12,6 +12,8 @@ from __future__ import annotations
 import random
 from typing import Any
 
+from .pools import ATTRIBUTES
+
 DISCOURSE_MODES = frozenset({"sentence", "coreference", "meeting_notes"})
 
 _COREF_TEMPLATES: dict[str, tuple[str, ...]] = {
@@ -30,6 +32,21 @@ _COREF_TEMPLATES: dict[str, tuple[str, ...]] = {
     ),
 }
 
+_LONG_RANGE_COREF_TEMPLATES: dict[str, tuple[str, ...]] = {
+    "update": (
+        "Following up on my earlier {label} note — change it to {value}.",
+        "Circling back to that {label} thread from earlier: move it to {value}.",
+    ),
+    "correction": (
+        "Sorry, revisiting what I mentioned earlier regarding {label} — that should be {value}.",
+        "Correction on my earlier {label} detail: it is actually {value}.",
+    ),
+    "retraction": (
+        "Circling back to my earlier {label} note — please disregard that and stop using it.",
+        "Actually, please forget what I mentioned earlier regarding {label}.",
+    ),
+}
+
 _MEETING_NOTE_LEAD_INS: tuple[str, ...] = (
     "Notes from {actor}'s sync: {text}",
     "Status log ({actor}): {text}",
@@ -42,10 +59,10 @@ _MEETING_FOLLOWUP_LEAD_INS: tuple[str, ...] = (
 )
 
 
-def _format_coref(kind: str, template_idx: int, value: str | None) -> str:
-    pool = _COREF_TEMPLATES[kind]
+def _format_coref(kind: str, template_idx: int, value: str | None, *, long_range: bool = False, label: str = "detail") -> str:
+    pool = _LONG_RANGE_COREF_TEMPLATES[kind] if long_range else _COREF_TEMPLATES[kind]
     tpl = pool[template_idx % len(pool)]
-    return tpl.format(value=value or "")
+    return tpl.format(value=value or "", label=label)
 
 
 def apply_discourse(
@@ -76,11 +93,17 @@ def apply_discourse(
             if isinstance(patch, dict) and "content" in patch:
                 cf_targets.setdefault(eid, []).append(patch)
 
-    # Track recent salient (subject, attribute) anchor per actor within past events.
+    # Track recent salient (subject, attribute) anchor per actor across ALL
+    # agent-visible conversational/distractor turns, so interleaved interference
+    # never leaves a bare pronoun ("that"/"it") dangling 50 turns after its referent.
     last_anchor_by_actor: dict[str, tuple[str, str, int]] = {}
-    past_turn = 0
+    visible_turn = 0
 
     for event in events:
+        if event.get("visibility") in {"agent", "both"} and event.get("type") in {
+            "interaction", "document", "distractor", "observation",
+        }:
+            visible_turn += 1
         if event.get("stage") != "past" or event.get("type") not in {"interaction", "document"}:
             continue
         eid = event["id"]
@@ -92,28 +115,30 @@ def apply_discourse(
         actor_name = str((actors.get(actor_id) or {}).get("display_name") or actor_id or "Participant")
         subject = str(meta.get("subject") or "")
         attr = str(meta["spec"])
+        attr_label = ATTRIBUTES[attr].label if attr in ATTRIBUTES else attr.replace("_", " ")
         kind = str(meta["kind"])
-        past_turn += 1
 
         anchor = last_anchor_by_actor.get(actor_id)
-        same_thread = (
-            anchor is not None
-            and anchor[0] == subject
-            and anchor[1] == attr
-            and (past_turn - anchor[2]) <= 3
-        )
+        matching_anchor = anchor is not None and anchor[0] == subject and anchor[1] == attr
+        local_thread = matching_anchor and (visible_turn - anchor[2]) <= 3
+        long_range_thread = matching_anchor and (visible_turn - anchor[2]) > 3
 
         if discourse_mode == "coreference":
-            if same_thread and kind in _COREF_TEMPLATES:
-                tpl_idx = rng.randrange(len(_COREF_TEMPLATES[kind]))
-                event["content"] = _format_coref(kind, tpl_idx, meta.get("value"))
+            if (local_thread or long_range_thread) and kind in _COREF_TEMPLATES:
+                pool = _LONG_RANGE_COREF_TEMPLATES[kind] if long_range_thread else _COREF_TEMPLATES[kind]
+                tpl_idx = rng.randrange(len(pool))
+                event["content"] = _format_coref(
+                    kind, tpl_idx, meta.get("value"), long_range=long_range_thread, label=attr_label
+                )
                 # Mirror the exact same coreference template onto paired counterfactual swaps.
                 for patch in cf_targets.get(eid, []):
                     cf_val = patch.get("_mib_cf_value")
                     if cf_val is not None:
-                        patch["content"] = _format_coref(kind, tpl_idx, str(cf_val))
+                        patch["content"] = _format_coref(
+                            kind, tpl_idx, str(cf_val), long_range=long_range_thread, label=attr_label
+                        )
         elif discourse_mode == "meeting_notes":
-            if same_thread:
+            if local_thread:
                 lead_pool = _MEETING_FOLLOWUP_LEAD_INS
             else:
                 lead_pool = _MEETING_NOTE_LEAD_INS
@@ -125,7 +150,7 @@ def apply_discourse(
                     if isinstance(patch.get("content"), str) and patch["content"]:
                         patch["content"] = lead_tpl.format(actor=actor_name, text=patch["content"])
 
-        last_anchor_by_actor[actor_id] = (subject, attr, past_turn)
+        last_anchor_by_actor[actor_id] = (subject, attr, visible_turn)
 
     # Strip any internal helper marker from counterfactual patches before serialization.
     for patches in cf_targets.values():
