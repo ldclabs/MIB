@@ -32,7 +32,8 @@
         "0.1.0",
         "0.2.0",
         "0.2.1",
-        "0.3.0"
+        "0.3.0",
+        "0.3.1"
       ]
     },
     "runner_version": {
@@ -124,6 +125,10 @@
           },
           "statistically_distinguishable": {
             "type": "boolean"
+          },
+          "paired_ci_unavailable": {
+            "type": "string",
+            "description": "Why a requested paired interval could not be computed."
           }
         }
       }

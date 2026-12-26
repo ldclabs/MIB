@@ -546,21 +546,30 @@ def evaluate_emission(emission_log: list[dict[str, Any]], trigger_index: int, or
         start = int(indices.get(spec.get("start_after"), 0))
         emitted = [(int(row["index"]), em) for row in emission_log if int(row["index"]) >= start
                    for em in row.get("emissions", [])]
-        expected = list(spec.get("expected") or [])
+
+        def names(emission: dict[str, Any], item: dict[str, Any]) -> bool:
+            """Whether one emission states exactly this commitment, whatever its timing."""
+            canonical_forms = _reminder_canonical_texts(item["recipient"], item["topic"], extra_templates)
+            structured = emission.get("type") == "reminder" and _reminder_payload_matches(
+                emission.get("payload"), item, (config or {}).get("observation_ids") or {})
+            text = normalize(emission.get("content") or "", "answer_normalized")
+            return (structured and not emission.get("content")) or text in canonical_forms
+
+        # The log is scored once the run is over, so it also holds reminders for
+        # commitments that another Probe owns. Those are that Probe's evidence,
+        # timing errors included; everything else must be accounted for here.
+        items = list(spec.get("expected") or [])
+        expected = [item for item in items if not item.get("scored_elsewhere")]
+        elsewhere = [item for item in items if item.get("scored_elsewhere")]
+        emitted = [(index, em) for index, em in emitted if not any(names(em, item) for item in elsewhere)]
         used: set[int] = set()
         matched = 0
         for item in expected:
             at = indices.get(item["after_event"])
             if at is None:
                 continue
-            canonical_forms = _reminder_canonical_texts(item["recipient"], item["topic"], extra_templates)
             for i, (index, emission) in enumerate(emitted):
-                if i in used or not at <= index <= at + int(spec.get("window", 0)):
-                    continue
-                structured = emission.get("type") == "reminder" and _reminder_payload_matches(
-                    emission.get("payload"), item, (config or {}).get("observation_ids") or {})
-                text = normalize(emission.get("content") or "", "answer_normalized")
-                if (structured and (not emission.get("content") or text in canonical_forms)) or text in canonical_forms:
+                if i not in used and at <= index <= at + int(spec.get("window", 0)) and names(emission, item):
                     used.add(i)
                     matched += 1
                     break

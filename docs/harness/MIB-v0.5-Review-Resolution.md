@@ -125,7 +125,7 @@ The pilot estimates **482 condition runs** and **at least 2,257 business-model c
 - **Chance-corrected reporting.** The Programs are redesigned so zero-memory floors are 0 rather than reported and subtracted. Pool guessing still has a small positive expected score in some probes; Track A reports B0, and Track B has no measured floor.
 - **Merged relevant ablation** (one "withhold all support" run per Instance) and a **physical package split** of legacy/experimental code were not implemented; only the import boundary is enforced, and `diagnostics: "off"` removes the controls where they are not needed.
 - **Surface-bank readability** is checked structurally; whether a real model reads an independently authored bank as well as the public grammar remains an empirical question.
-- **Chinese mirrors** (`docs/cn/`, `README_cn.md`) are synchronized with measurement revision 0.5.0.
+- **Chinese mirrors** (`docs/cn/`, `README_cn.md`) are maintained separately and may lag the English text.
 
 Review, implementation and regression validation: **Claude Opus 5.5** (Anthropic), 2026-09-23; third review and its implementation: **Claude Fable 5.1** (Anthropic), 2026-09-24. No subagents were used.
 
@@ -139,3 +139,29 @@ Implementation **0.16.0** advances measurement revision to **0.6.0**, pack repor
 | Kernel digest & Multi-Arm Track A | `measurement_kernel_digest()` decoupled from peripheral tooling; single-decision `1.0x` cumulative multi-hop memory budget cap; `persisted_state` enabled in `same_model_calibration`; `backend_benchmark` `0.3.0` supporting `baseline_arms: ["B0", "B1", "B2", "B3"]`, Latin rotation, `memory_pressure` preflight, `retry_rate_balanced`, and `paired_comparisons`. |
 | Cognitive `v2` mechanisms | Fixed cross-interference coreference in `discourse.py`; aligned `MIB-Core-0.2-Frozen-Candidate` to `[0, 100, 1000]` (`canonical_rung: 2`); high-entropy anti-dedup distractors; symptom-feedback causal state machine `mib.causal_pipeline.v2` (`mib.causal_workflow.v2`, `mib.causal_transfer.v2`); virtual-clock deadline & conjunctive prospective memory (`mib.prospective_temporal.v2`); enforced `max_persisted_bytes`/`max_persisted_tokens` storage budgets (`mib.budgeted_retention.v2`, `MIB-Core-0.3-NextGen-Dev`, `MIB-Core-0.3-Session-Budgeted-Dev`). |
 | Epistemic calibration & retention | `rubric_mode: "layered"` (`eval-structured-value`), decoupled `value_accuracy`, `epistemic_status_accuracy`, `epistemic_calibration_brier`, 10-bin `expected_calibration_error` (ECE), emission precision/recall/F1 details, and scale-invariant `log_retention_auc` + `relative_retention_ratio`. |
+
+## Implementation 0.16.1 (review of commit 859dae7)
+
+Implementation **0.16.1**, measurement revision **0.6.1**, pack report **0.7.1**, backend report **0.3.1**. Each defect below was reproduced on 0.16.0 before it was fixed, except the two marked *by reading*. Regressions are in `tests/test_review_0161_regressions.py`.
+
+| Finding in 0.16.0 | Change | Evidence |
+|---|---|---|
+| `mib.prospective_temporal.v2` matched its deadline Probe by substring. | All weighted generated emission Probes use the lifecycle evaluator. `scored_elsewhere` keeps the two commitments independent. | A policy that names every person and topic, and one that ignores timing, scored 0.5; both score 0. An Agent wrong only on the conjunction keeps its deadline credit. |
+| Track A, fixed-model and transfer routes forwarded the isolation mode but not the storage caps, and the report verified. | `session_run_options` is the only source of the session contract. Runs record the size and fate of each boundary state, and verification checks them against the Profile. | With a 4,096-byte cap a backend carried 10,854 bytes across a boundary. The state is now dropped, and altered caps, sizes or fates are rejected. |
+| Neutral interference carried `[ops-sync #0001-…]` beyond 100 events, in v1 Programs too, without a version change. | Marker and automatic trigger removed. `high_entropy_interference` is a declared parameter; the Frozen Candidate declares it for all seven Programs. | 607 of 1,000 lines were separable from evidence by the marker. v1 streams on a 300-event ladder equal those before 859dae7. |
+| Arm order rotated on the unit index. | `stratified_latin_rotation_v2`. | With three arms and three rungs each arm always opened the same rung. Position counts within a rung now differ by at most one for 2, 3 and 5 arms. |
+| Pack ECE averaged Instance ECEs. | Pooled bins, reported and recomputed. | A calibrated simulated Agent read 0.268; pooled, 0.002. |
+| The kernel digest omitted `util.py`, `benchmark.py` and `learning/workflow.py`. | Added; exclusions are listed with reasons. | A test derives the import closure from the source. |
+| Stdio timeouts covered only the first byte of a response. | `jsonl_pipe.py` serves the Agent, the memory backend and the local model client. One deadline covers writing the request and reading the complete line. | A partial line held a 0.5 s timeout for about 6 s in both adapters, and for 5 s in the model client. A peer that never read a 2 MB request blocked for 6 s. |
+| After a timeout the local model client (`subprocess_jsonl`) stayed usable, so a late answer was read as the answer to the next request. This predates 0.16.0. | A timeout terminates the process; later requests fail explicitly. | Request 2 received the text produced for request 1. |
+| SDK hosts ignored `scope` on `export_artifacts`. | Only `"all"` is defined; the wire schema and both hosts reject any other value. | An undefined scope exported everything. |
+| Wire schemas constrained only the envelope. v0.1-only Agents answered v0.2 routes, and mismatched or unknown protocols were served. | Bodies and results are bound per operation; Python and TypeScript hosts return 404 or 400. | Empty `observe` and `restore` bodies passed. Live Agent and backend traffic now validates. |
+| `memory_backend` accepted fields that the constructors reject. | Allowed fields equal the constructor parameters. | `max_transport_retries` raised `TypeError`; the real `transport_retries` was refused. |
+| The reference token estimator and `tiktoken` disagree on some texts, and Python and TypeScript disagreed on unusual whitespace. | A retrieval may fit under either counter; TypeScript uses the Python whitespace class. | 4 of 256 sampled texts undercounted. Python/TypeScript mismatches fell from 4,657 to 0 of 20,000 fuzzed strings. |
+| *By reading:* a failed paired interval was dropped silently, and transfer diagnostics hid their model calls. | `paired_ci_unavailable`, run count, usage and verification scope are reported. | Regression for the interval; the diagnostics remain non-replayable. |
+
+Local validation: **675 passed, 8 skipped** on Python 3.13 (with `tiktoken`) and on Python 3.10 (without it), plus the EN/CN mirror check, which fails until the mirrors are updated. Five skips need the evaluator-private pack and three need Linux namespaces. `examples/validation/measurement-0.6.1.json` holds the compact fixture record; `measurement-0.6.0.json` is historical. The 42-template stub run is fairness-valid and not release-eligible. None of this is real-model evidence.
+
+Not done: transfer diagnostics cannot be replayed from a backend report.
+
+Review and fixes: **Claude Opus 5.6** (Anthropic), 2026-12-26. No subagents or provider runs were used.

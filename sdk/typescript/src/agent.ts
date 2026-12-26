@@ -62,6 +62,16 @@ export class AgentHost {
 
   async dispatch(req: ProtocolEnvelope): Promise<ProtocolEnvelope> {
     this.evictExpired();
+    if (req.protocol && !SUPPORTED_AGENT_PROTOCOLS.has(req.protocol)) {
+      return {
+        mib: this.defaultProtocol === "mib-agent/0.2" ? "0.2" : "0.1",
+        protocol: this.defaultProtocol,
+        run_id: req.run_id ?? "",
+        request_id: req.request_id ?? "",
+        status: "error",
+        error: { code: "unsupported_protocol", message: `Unsupported protocol: ${req.protocol}` },
+      };
+    }
     const rid = req.run_id ?? "";
     const key = JSON.stringify([req.operation, req.request_id]);
     const perform = async () => {
@@ -251,13 +261,11 @@ export function serveAgentHttp(
       res.end(data);
     };
 
-    const routed = routePath(req.url ?? "");
+    const target = routePath(req.url ?? "");
+    // A v0.1-only Agent must not masquerade on any v0.2 route.
+    const routed = target?.protocol === "mib-agent/0.2" && host.defaultProtocol !== "mib-agent/0.2" ? null : target;
     if (req.method === "GET") {
       if (!routed || routed.op !== "describe") {
-        writeJson(404, { error: "not_found" });
-        return;
-      }
-      if (routed.protocol === "mib-agent/0.2" && host.defaultProtocol !== "mib-agent/0.2") {
         writeJson(404, { error: "not_found" });
         return;
       }
@@ -313,6 +321,10 @@ export function serveAgentHttp(
     }
     if (!payload || typeof payload !== "object" || payload.operation !== routed.op || !payload.run_id) {
       writeJson(400, { status: "error", error: { code: "invalid_request", message: "URL operation mismatch" } });
+      return;
+    }
+    if (payload.protocol && payload.protocol !== routed.protocol) {
+      writeJson(400, { status: "error", error: { code: "protocol_mismatch", message: "URL protocol does not match request.protocol" } });
       return;
     }
     const resp = await host.dispatch(payload);

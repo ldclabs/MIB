@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:mib:0.2:schema:agent-wire",
   "title": "MIB Agent Wire Protocol (mib-agent/0.1 and mib-agent/0.2)",
-  "description": "Machine-readable wire contract for MIB Track B Agent Adapter requests, responses, and descriptors over stdio JSONL and HTTP JSON.",
+  "description": "Machine-readable wire contract for MIB Track B Agent Adapter requests, responses, and descriptors over stdio JSONL and HTTP JSON. Request bodies are constrained by operation. A response does not name its operation, so validate its body against the matching *Result definition.",
   "$defs": {
     "ProtocolVersion": {
       "type": "string",
@@ -188,6 +188,222 @@
         "retryable": { "type": "boolean" }
       }
     },
+    "ToolDefinition": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_schema": {
+          "type": "object"
+        }
+      }
+    },
+    "ResetBody": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "mode": {
+          "const": "fresh"
+        },
+        "seed": {
+          "type": [
+            "integer",
+            "string",
+            "null"
+          ]
+        },
+        "virtual_time": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ObserveBody": {
+      "type": "object",
+      "required": [
+        "observation"
+      ],
+      "properties": {
+        "observation": {
+          "$ref": "#/$defs/Observation"
+        }
+      }
+    },
+    "RespondBody": {
+      "type": "object",
+      "required": [
+        "interaction_id",
+        "input"
+      ],
+      "properties": {
+        "interaction_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input": {
+          "type": "object"
+        }
+      }
+    },
+    "ActBody": {
+      "type": "object",
+      "required": [
+        "task_id",
+        "continuation"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "goal": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolDefinition"
+          }
+        },
+        "continuation": {
+          "type": "boolean"
+        }
+      },
+      "description": "mib-agent/0.2 repeats goal, constraints and tools on every turn; mib-agent/0.1 sends them on the first turn only."
+    },
+    "MaintainBody": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "budget": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "RestoreBody": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "type": "string"
+        }
+      }
+    },
+    "LifecycleAck": {
+      "type": "object",
+      "required": [
+        "accepted"
+      ],
+      "properties": {
+        "accepted": {
+          "const": true
+        }
+      },
+      "description": "Positive lifecycle acknowledgement; anything else invalidates the run."
+    },
+    "ObserveResult": {
+      "type": "object",
+      "required": [
+        "accepted"
+      ],
+      "properties": {
+        "accepted": {
+          "const": true
+        },
+        "emissions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Emission"
+          }
+        }
+      }
+    },
+    "RespondResult": {
+      "type": "object",
+      "required": [
+        "output"
+      ],
+      "properties": {
+        "interaction_id": {
+          "type": "string"
+        },
+        "output": {
+          "$ref": "#/$defs/AgentOutput"
+        }
+      }
+    },
+    "ActResult": {
+      "type": "object",
+      "required": [
+        "result"
+      ],
+      "properties": {
+        "task_id": {
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/ActStep"
+        }
+      }
+    },
+    "SessionBoundaryResult": {
+      "type": "object",
+      "required": [
+        "accepted"
+      ],
+      "properties": {
+        "accepted": {
+          "const": true
+        },
+        "persisted_state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ExportStateResult": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "type": "string"
+        }
+      }
+    },
     "RequestEnvelope": {
       "type": "object",
       "additionalProperties": false,
@@ -200,7 +416,181 @@
         "operation": { "$ref": "#/$defs/Operation" },
         "virtual_time": { "type": ["string", "null"] },
         "body": { "type": "object" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "protocol"
+            ],
+            "properties": {
+              "protocol": {
+                "const": "mib-agent/0.1"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "mib": {
+                "const": "0.1"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "protocol"
+            ],
+            "properties": {
+              "protocol": {
+                "const": "mib-agent/0.2"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "mib": {
+                "const": "0.2"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "not": {
+                  "const": "describe"
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "run_id",
+              "request_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "reset"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ResetBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "observe"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ObserveBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "respond"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/RespondBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "act"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ActBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "maintain"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/MaintainBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "restore"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/RestoreBody"
+              }
+            }
+          }
+        }
+      ]
     },
     "ResponseEnvelope": {
       "type": "object",

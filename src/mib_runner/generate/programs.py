@@ -58,7 +58,8 @@ class Program:
     # Unchanged v1 scenario programs preserve their 0.5.0 deterministic stream
     # identity across measurement/report upgrades; v2 programs in nextgen.py
     # stamp MEASUREMENT_REVISION explicitly (AGENTS.md: distinguish scenario,
-    # measurement, report, protocol, and Profile versions).
+    # measurement, report, protocol, and Profile versions). A change to shared
+    # generation code must be an explicit parameter or a new Program version.
     ID = ""
     VERSION = "0.5.0"
     SUITE = ""

@@ -518,6 +518,8 @@ class MemoryBackendHost:
                     elif op == "restore":
                         inst.on_restore(state=str(body_in.get("state") or ""), virtual_time=vtime)
                     elif op == "export_artifacts":
+                        if body_in.get("scope", "all") != "all":
+                            raise ValueError(f"unsupported export_artifacts scope: {body_in['scope']!r}")
                         res["artifacts"] = list(inst.on_export_artifacts(virtual_time=vtime) or [])
                     elif op == "inject_artifacts":
                         res["artifact_ids"] = list(

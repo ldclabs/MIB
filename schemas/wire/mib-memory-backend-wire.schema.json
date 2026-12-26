@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:mib:0.2:schema:memory-backend-wire",
   "title": "MIB Memory Backend Wire Protocol (mib-memory-backend/0.1 and mib-memory-backend/0.2)",
-  "description": "Machine-readable wire contract for MIB Track A Memory Backends over HTTP JSON and sandboxed stdio JSONL, including active cognition and optional AO artifact introspection.",
+  "description": "Machine-readable wire contract for MIB Track A Memory Backends over HTTP JSON and sandboxed stdio JSONL, including active cognition and optional AO artifact introspection. Request bodies are constrained by operation. A response does not name its operation, so validate its body against the matching *Result definition; every non-describe result carries cumulative costs.",
   "$defs": {
     "ProtocolVersion": {
       "type": "string",
@@ -113,6 +113,284 @@
         }
       }
     },
+    "ResetBody": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "mode": {
+          "const": "fresh"
+        },
+        "seed": {
+          "type": [
+            "integer",
+            "string",
+            "null"
+          ]
+        },
+        "virtual_time": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ObserveBody": {
+      "type": "object",
+      "required": [
+        "observation"
+      ],
+      "properties": {
+        "observation": {
+          "type": "object",
+          "required": [
+            "observation_id",
+            "type"
+          ],
+          "properties": {
+            "observation_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "type": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "RetrieveBody": {
+      "type": "object",
+      "required": [
+        "query",
+        "limit_chars"
+      ],
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "limit_chars": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "limit_tokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tokenizer": {
+          "const": "o200k_base",
+          "description": "Count with exact o200k_base or with the o200k_base@mib-ref-v1 reference estimator; both are accepted."
+        }
+      },
+      "dependentRequired": {
+        "limit_tokens": [
+          "tokenizer"
+        ]
+      }
+    },
+    "ExpandBody": {
+      "type": "object",
+      "required": [
+        "item_ids",
+        "limit_chars"
+      ],
+      "properties": {
+        "item_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "limit_chars": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "limit_tokens": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "tokenizer": {
+          "const": "o200k_base",
+          "description": "Count with exact o200k_base or with the o200k_base@mib-ref-v1 reference estimator; both are accepted."
+        }
+      },
+      "dependentRequired": {
+        "limit_tokens": [
+          "tokenizer"
+        ]
+      }
+    },
+    "MaintainBody": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "budget": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "RestoreBody": {
+      "type": "object",
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "type": "string"
+        }
+      }
+    },
+    "ExportArtifactsBody": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "const": "all",
+          "description": "Reserved. Only the complete export is defined; hosts reject any other scope."
+        }
+      }
+    },
+    "InjectArtifactsBody": {
+      "type": "object",
+      "required": [
+        "artifacts"
+      ],
+      "properties": {
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryArtifact"
+          }
+        }
+      }
+    },
+    "LifecycleAck": {
+      "type": "object",
+      "required": [
+        "accepted",
+        "cost_scope",
+        "costs"
+      ],
+      "properties": {
+        "accepted": {
+          "const": true
+        },
+        "cost_scope": {
+          "const": "cumulative_run"
+        },
+        "costs": {
+          "$ref": "#/$defs/CostSummary"
+        }
+      }
+    },
+    "CloseResult": {
+      "type": "object",
+      "required": [
+        "closed",
+        "cost_scope",
+        "costs"
+      ],
+      "properties": {
+        "closed": {
+          "const": true
+        },
+        "cost_scope": {
+          "const": "cumulative_run"
+        },
+        "costs": {
+          "$ref": "#/$defs/CostSummary"
+        }
+      }
+    },
+    "RetrievalResult": {
+      "type": "object",
+      "required": [
+        "items",
+        "truncated",
+        "cost_scope",
+        "costs"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryItem"
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "cost_scope": {
+          "const": "cumulative_run"
+        },
+        "costs": {
+          "$ref": "#/$defs/CostSummary"
+        }
+      }
+    },
+    "AttentionResult": {
+      "type": "object",
+      "required": [
+        "candidates",
+        "cost_scope",
+        "costs"
+      ],
+      "properties": {
+        "candidates": {
+          "type": "array"
+        },
+        "cost_scope": {
+          "const": "cumulative_run"
+        },
+        "costs": {
+          "$ref": "#/$defs/CostSummary"
+        }
+      }
+    },
+    "ExportStateResult": {
+      "type": "object",
+      "required": [
+        "state",
+        "cost_scope",
+        "costs"
+      ],
+      "properties": {
+        "state": {
+          "type": "string"
+        },
+        "cost_scope": {
+          "const": "cumulative_run"
+        },
+        "costs": {
+          "$ref": "#/$defs/CostSummary"
+        }
+      }
+    },
+    "ExportArtifactsResult": {
+      "type": "object",
+      "required": [
+        "artifacts",
+        "cost_scope",
+        "costs"
+      ],
+      "properties": {
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MemoryArtifact"
+          }
+        },
+        "cost_scope": {
+          "const": "cumulative_run"
+        },
+        "costs": {
+          "$ref": "#/$defs/CostSummary"
+        }
+      }
+    },
     "RequestEnvelope": {
       "type": "object",
       "additionalProperties": false,
@@ -125,7 +403,219 @@
         "operation": { "$ref": "#/$defs/Operation" },
         "virtual_time": { "type": ["string", "null"] },
         "body": { "type": "object" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "protocol"
+            ],
+            "properties": {
+              "protocol": {
+                "const": "mib-memory-backend/0.1"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "mib": {
+                "const": "0.1"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "protocol"
+            ],
+            "properties": {
+              "protocol": {
+                "const": "mib-memory-backend/0.2"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "mib": {
+                "const": "0.2"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "not": {
+                  "const": "describe"
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "run_id",
+              "request_id"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "reset"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ResetBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "observe"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ObserveBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "retrieve"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/RetrieveBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "expand"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ExpandBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "maintain"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/MaintainBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "restore"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/RestoreBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "export_artifacts"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/ExportArtifactsBody"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "operation"
+            ],
+            "properties": {
+              "operation": {
+                "const": "inject_artifacts"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "$ref": "#/$defs/InjectArtifactsBody"
+              }
+            }
+          }
+        }
+      ]
     },
     "ResponseEnvelope": {
       "type": "object",

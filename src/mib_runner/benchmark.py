@@ -175,7 +175,8 @@ def hierarchical_bootstrap(
             metrics = paired_causal_metrics(rr, tolerances) + full_run_metrics([full])
             rep_stats[iid].append({
                 "dimensions": instance_dimension_scores(list(scenario.get("dimensions", [])), [full], metrics),
-                "metrics": {m["name"]: float(m["value"]) for m in metrics},
+                # ECE is a pooled statistic, so resampling Instance means cannot bound it.
+                "metrics": {m["name"]: float(m["value"]) for m in metrics if m["name"] != "expected_calibration_error"},
                 "metric_counts": {m['name']: int(m.get('eligible_n', 1)) for m in metrics},
             })
 
@@ -646,11 +647,7 @@ def execute_plan(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Unified execution engine shared by static, materialized, and generated packs."""
     include_interventions, skip_kinds = intervention_schedule(profile, descriptor)
-    isolation = session_isolation_policy(profile)
-    regime = profile.get("measurement_regime") or {}
-    max_persisted_bytes = regime.get("max_persisted_bytes")
-    max_persisted_tokens = regime.get("max_persisted_tokens")
-    budget_tokenizer = str(regime.get("budget_tokenizer", "o200k_base"))
+    session_options = session_run_options(profile)
 
     units = [
         (instance, rep, agent_seed_fn(instance, rep))
@@ -670,7 +667,7 @@ def execute_plan(
             "units_digest": contract_digest([(instance_key(inst), rep, seed) for inst, rep, seed in units]),
             "include_ablations": bool(include_ablations),
             "transfer_matrix": transfer_diagnostics and transfer_matrix,
-            "session_isolation": isolation,
+            "session_isolation": session_options["session_isolation"],
             "descriptor_digest": contract_digest(descriptor),
         }
         store = CheckpointStore(
@@ -689,10 +686,7 @@ def execute_plan(
             repetition=rep,
             agent_seed=agent_seed,
             skip_ablation_kinds=skip_kinds,
-            session_isolation=isolation,
-            max_persisted_bytes=max_persisted_bytes,
-            max_persisted_tokens=max_persisted_tokens,
-            budget_tokenizer=budget_tokenizer,
+            **session_options,
         )
         _, _, notes = validate_causal_pairs(runs)
         unit_warnings = pair_warnings(runs[0]["scenario_instance_id"], notes)
@@ -700,7 +694,8 @@ def execute_plan(
         if transfer_diagnostics and transfer_matrix:
             from .experimental.transfer_matrix import run_transfer_matrix
             output["diagnostics"] = run_transfer_matrix(scenario=instance, agent_factory=agent_factory,
-                                                        repetition=rep, agent_seed=agent_seed)
+                                                        repetition=rep, agent_seed=agent_seed,
+                                                        session_options=session_options)
         return output
 
     unit_outputs = execute_units(
@@ -931,6 +926,25 @@ def session_isolation_policy(profile: dict[str, Any]) -> str:
     if mode not in {"acknowledged", "persisted_state"}:
         raise ValueError(f"unsupported session_isolation policy: {mode!r}")
     return mode
+
+
+def session_run_options(profile: dict[str, Any]) -> dict[str, Any]:
+    """The Profile's whole session contract, as keyword arguments of ``run_condition``.
+
+    Every route that executes a Profile (Track B packs, Track A backends,
+    same-model calibration, transfer cells) must forward all of it. Forwarding
+    the isolation mode alone would report a storage-bounded Profile whose
+    bounds were never applied.
+    """
+    regime = profile.get("measurement_regime") or {}
+    options: dict[str, Any] = {"session_isolation": session_isolation_policy(profile)}
+    limits = {k: int(regime[k]) for k in ("max_persisted_bytes", "max_persisted_tokens") if regime.get(k) is not None}
+    if limits and options["session_isolation"] != "persisted_state":
+        raise ValueError(f"{sorted(limits)} require measurement_regime.session_isolation='persisted_state'")
+    options.update(limits)
+    if "max_persisted_tokens" in limits:
+        options["budget_tokenizer"] = str(regime.get("budget_tokenizer", "o200k_base"))
+    return options
 
 
 def intervention_schedule(profile: dict[str, Any], descriptor: dict[str, Any]):

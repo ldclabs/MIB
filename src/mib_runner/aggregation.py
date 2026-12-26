@@ -6,7 +6,7 @@ import math
 from collections import defaultdict
 from typing import Any
 
-from .scoring import CAUSAL_DIM, mean
+from .scoring import CAUSAL_DIM, expected_calibration_error, mean, pool_calibration_bins
 
 def build_template_aggregate(template: dict[str, Any], instances: list[dict[str, Any]]) -> dict[str, Any]:
     dim_names = sorted({d for i in instances for d in (i.get("dimension_scores") or {})})
@@ -109,6 +109,8 @@ def aggregate_benchmark_causal_metrics(instances_by_template: dict[str, list[dic
         evidence_w = float(((templates_by_id[tid].get("scoring") or {}).get("dimension_weights") or {}).get(CAUSAL_DIM, 0.0)) or 1.0
         for name, vals in per_name.items():
             template_metric_values[name].append((mean(vals), evidence_w))
+    calibration = [m["bins"] for instances in instances_by_template.values() for i in instances
+                   for m in i.get("causal_metrics", []) if m["name"] == "expected_calibration_error" and m.get("bins")]
     out = []
     unit_map = {
         "memory_benefit": "normalized_delta",
@@ -135,6 +137,10 @@ def aggregate_benchmark_causal_metrics(instances_by_template: dict[str, list[dic
             "total_n": counts[name][1],
             "coverage": counts[name][0] / counts[name][1] if counts[name][1] else 0.0,
         })
+        if name == "expected_calibration_error" and calibration:
+            pooled = pool_calibration_bins(calibration)
+            out[-1].update(value=expected_calibration_error(pooled), bins=pooled,
+                           notes='10-bin ECE of the pooled canonical answers, not a mean of Instance ECEs.')
         if name in {'content_tracking_rate', 'stale_adoption_rate'}:
             totals = tracking_totals([i for values in instances_by_template.values() for i in values])
             out[-1].update(eligible_n=totals['eligible_n'], total_n=totals['total_n'],

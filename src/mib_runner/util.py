@@ -11,23 +11,42 @@ from pathlib import Path
 # causal metrics, dependence inference, or token budgeting. Peripheral CLI,
 # service, and SDK modules intentionally stay outside this kernel set so tooling
 # maintenance does not invalidate score verification of 0.7.0+ pack reports.
+# The set must stay closed under import: a test requires every package module a
+# kernel module imports to be listed here or in MEASUREMENT_KERNEL_EXCLUSIONS.
 MEASUREMENT_KERNEL_MODULES = (
     "__init__.py",
     "adapter_contract.py",
     "aggregation.py",
+    "benchmark.py",
     "dependence.py",
     "episode.py",
     "evaluator.py",
     "late_sampling.py",
+    "learning/workflow.py",
     "materialize.py",
     "runner.py",
     "scoring.py",
     "tokenizer.py",
     "types.py",
+    "util.py",
     "validation.py",
     "world.py",
     "worldmodel.py",
 )
+
+
+# Imported by the kernel, but unable to change a measured value: each reason is
+# the claim a reviewer must re-check before moving a module across this line.
+MEASUREMENT_KERNEL_EXCLUSIONS = {
+    "transports.py": "carries envelopes; the kernel imports only its error type",
+    "report.py": "assembles and verifies artifacts from kernel functions",
+    "checkpoint.py": "schedules and resumes already defined units",
+    "model_clients.py": "business-model transport; the kernel imports only token field names",
+    "legacy/static_v01.py": "loads static Templates; materialize.py is in the kernel",
+    "experimental/transfer.py": "validates Transfer Support Annotations; a supplemental result family",
+    "experimental/transfer_diagnostics.py": "supplemental result family, never part of the MIB Score",
+    "experimental/transfer_matrix.py": "supplemental result family, never part of the MIB Score",
+}
 
 
 def _hash_paths(root: Path, paths: list[Path]) -> str:
@@ -43,11 +62,8 @@ def _hash_paths(root: Path, paths: list[Path]) -> str:
 def measurement_kernel_digest() -> str:
     """Bind only the core measurement kernel (world model, generators, runner, scoring)."""
     root = Path(__file__).resolve().parent
-    kernel_files = [root / name for name in MEASUREMENT_KERNEL_MODULES if (root / name).is_file()]
-    gen_dir = root / "generate"
-    if gen_dir.is_dir():
-        kernel_files.extend(gen_dir.rglob("*.py"))
-    return _hash_paths(root, kernel_files)
+    # A missing module is an error, not a smaller kernel with the same meaning.
+    return _hash_paths(root, [*(root / name for name in MEASUREMENT_KERNEL_MODULES), *(root / "generate").rglob("*.py")])
 
 
 def runner_source_digest() -> str:

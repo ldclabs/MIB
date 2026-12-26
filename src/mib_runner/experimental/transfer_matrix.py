@@ -166,8 +166,13 @@ def run_transfer_matrix(
     repetition: int = 0,
     agent_seed: int | str | None = None,
     cells: tuple[str, ...] = ("B", "OA", "OO", "AO"),
+    session_options: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run the diagnostic cells for one Scenario Instance.
+
+    ``session_options`` is the Profile's session contract
+    (``benchmark.session_run_options``). The AA cell is an ordinary full run, so
+    the diagnostic cells must cross session boundaries under the same rules.
 
     Returns diagnostic run records.  ``AO`` is skipped when the Agent exposes no
     Memory Adapter, which is the normal case for a black-box Track B system:
@@ -189,10 +194,12 @@ def run_transfer_matrix(
         run = run_condition(
             scenario=scenario,
             agent=agent_factory(),
+            agent_factory=agent_factory,
             condition=CELL_CONDITIONS[cell],
             repetition=repetition,
             agent_seed=agent_seed,
             probe_ids=set(probe_ids),
+            **(session_options or {}),
             **kwargs,
         )
         run.setdefault("extensions", {})["mib.transfer.cell"] = cell
@@ -235,6 +242,7 @@ def run_transfer_matrix(
                 probe_ids=probe_ids,
                 repetition=repetition,
                 agent_seed=agent_seed,
+                session_options=session_options or {},
             ))
     return [r for r in runs if r is not None]
 
@@ -247,6 +255,7 @@ def _run_ao_cell(
     probe_ids: list[str],
     repetition: int,
     agent_seed: int | str | None,
+    session_options: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Automatic content under oracle routing.
 
@@ -254,19 +263,30 @@ def _run_ao_cell(
     forms; the evaluator then selects from those artifacts and surfaces the
     selection at task time in a second, paired run.
     """
-    formation_agent = agent_factory()
+    made: list[Any] = []
+
+    def tracked_factory() -> Any:
+        made.append(agent_factory())
+        return made[-1]
+
+    tracked_factory()
     formation_run_id: str | None = None
     try:
         formation_run = run_condition(
             scenario=scenario,
-            agent=formation_agent,
+            agent=made[0],
+            agent_factory=tracked_factory,
             condition=CELL_CONDITIONS["AO"],
             repetition=repetition,
             agent_seed=agent_seed,
             probe_ids=set(),
             close_agent_on_complete=False,
+            **session_options,
         )
         formation_run_id = formation_run["run_id"]
+        # A persisted-state boundary replaces the Agent: the last instance holds
+        # what the system actually formed and carried over.
+        formation_agent = made[-1]
         contents_by_probe: dict[str, list[str]] = {}
         evidence: list[dict[str, Any]] = []
         for probe_id in probe_ids:
@@ -278,7 +298,7 @@ def _run_ao_cell(
         # ``run_condition`` deliberately left the Agent open so its formed
         # artifacts could be read.  Close it exactly the way the Runner would,
         # so a transport-backed Adapter still receives close(run_id).
-        close = getattr(formation_agent, "close", None)
+        close = getattr(made[-1], "close", None)
         if callable(close):
             try:
                 close(run_id=formation_run_id)
@@ -288,11 +308,13 @@ def _run_ao_cell(
     run = run_condition(
         scenario=scenario,
         agent=agent_factory(),
+        agent_factory=agent_factory,
         condition=CELL_CONDITIONS["AO"],
         repetition=repetition,
         agent_seed=agent_seed,
         probe_ids=set(probe_ids),
         pre_probe_injections=contents_by_probe,
+        **session_options,
     )
     run.setdefault("extensions", {})["mib.transfer.cell"] = "AO"
     run["extensions"]["mib.transfer.routing_evidence"] = evidence

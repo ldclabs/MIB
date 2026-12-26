@@ -142,7 +142,7 @@ It is the **Agent + Memory system as a cross-temporal cognitive system**.
 
 ## What MIB Measures
 
-MIB-Core evaluates six capability dimensions in measurement revision 0.6.0 (scenario format v0.2, implementation v0.16.0):
+MIB-Core evaluates six capability dimensions in measurement revision 0.6.1 (scenario format v0.2, implementation v0.16.1):
 
 | Dimension                     | What it asks                                                                                                                            |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
@@ -309,7 +309,7 @@ A pack is `Programs × seeds × rungs`. Rungs preserve future requests and the v
 | `MIB-Core-0.2-Pilot-Dev` | 7 | Single-rung (100 events) budgeted fixed-model pilot |
 | `MIB-Core-0.2-Horizon-Dev` | 7 | Long visible history (100 / 2,000 / 10,000 events), headline only |
 | `MIB-Core-0.2-Frozen-Candidate` | 7 | 12-seed MIB-M candidate (0 / 100 / 1000 events, rung 2), stratified permutation gate |
-| `MIB-Core-0.3-NextGen-Dev` | 7 | Measurement 0.6.0 next-gen mechanisms: symptom-feedback causal pipelines, deadline/conjunctive prospective memory, layered epistemic calibration |
+| `MIB-Core-0.3-NextGen-Dev` | 7 | Next-gen mechanisms: symptom-feedback causal pipelines, deadline/conjunctive prospective memory, layered epistemic calibration |
 | `MIB-Core-0.3-Session-Budgeted-Dev` | 7 | Enforced `persisted_state` session isolation with hard `max_persisted_bytes` / `max_persisted_tokens` caps |
 
 `interference_tokens` is retained as a legacy field name for **whitespace words**, not tokenizer tokens. No context-overflow claim follows from it. Runner telemetry measures serialized bytes and time; model telemetry records supplied token usage separately.
@@ -498,9 +498,19 @@ The harness also counterbalances condition execution order and checks model stat
 
 ## Current Status
 
-MIB uses scenario format v0.2, measurement revision **0.6.0**, pack report **0.7.0**, memory backend report **0.3.0**, and implementation **0.16.0** (retaining 100% backward verification of historical `0.1.0`–`0.6.0` pack reports, `0.1.0`–`0.2.1` backend reports, and `0.1.0`–`0.2.0` same-model calibration reports).
+MIB uses scenario format v0.2, measurement revision **0.6.1**, pack report **0.7.1**, memory backend report **0.3.1**, and implementation **0.16.1**. Reports from earlier versions verify under their own declared rules; source-bound reports, including pack report 0.7.0, need the bundle that produced them.
 
-Implementation **0.16.0** completes a comprehensive protocol, measurement, and cognitive overhaul:
+Implementation **0.16.1** corrects 0.16.0. Scores of the affected Programs and Profiles are not comparable with 0.6.0:
+
+- `mib.prospective_temporal.v2` gave half credit to policies that remember nothing or ignore timing; both now score 0, and each Probe scores only its own commitment;
+- `max_persisted_bytes` / `max_persisted_tokens` now apply on every route, including Track A, fixed-model calibration and transfer cells, and reports record the size and fate of each boundary state;
+- high-entropy interference is an explicit Program parameter without a visible marker, so v1 Programs keep their 0.5 observation streams;
+- calibration error is computed from pooled answers instead of averaged per Instance, and backend arm order is balanced within every rung;
+- wire schemas constrain operation bodies, HTTP hosts serve only the protocol a route names, and stdio timeouts cover the whole exchange, so a late local-model answer is no longer read as the answer to the next request.
+
+[Findings and evidence](docs/harness/MIB-v0.5-Review-Resolution.md#implementation-0161-review-of-commit-859dae7).
+
+Implementation **0.16.0** introduced:
 
 - **Unified v0.2 wire contracts & SDK parity:** evolves `mib-agent/0.2` alongside `mib-memory-backend/0.2` with machine-readable wire schemas (`schemas/wire/*.schema.json`), unified `persisted_state` capability preflight + `export_state`/`restore`, sandboxed `StdioMemoryBackend` JSONL transport, `AO` `artifact_introspection` (`export_artifacts`/`inject_artifacts`), per-`run_id` concurrency locks, in-flight TTL protection, `(operation, request_id)` idempotency caching, and a zero-dependency TypeScript `o200k_base@mib-ref-v1` token counter/clipper;
 - **Kernel-scoped digest & Multi-Arm Track A engine:** decouples `measurement_kernel_digest` from peripheral CLI/service/SDK maintenance, caps `SameModelAgent` multi-hop memory tools under a **single-decision `1.0x` cumulative unique memory budget**, enables `persisted_state` isolation in `same_model_calibration`, and upgrades `backend_benchmark` (`0.3.0`) to compare external backends against `B0..B3` under Latin rotation, memory-pressure preflight, `retry_rate_balanced` auditing, paired baseline comparisons, and optional `AO` Formation Efficiency diagnostics;
@@ -692,7 +702,7 @@ mib compare /tmp/mib-agent-a.json /tmp/mib-agent-b.json
 
 The pilot fixes seven mechanisms, one rung (100 interference events), five independent seeds, one repetition, and a common 3,500-character context budget; the median visible history is about 4.2 times that budget, and the preflight refuses a bounded experiment whose budget does not bind. Business-model observation decisions use the public `environment_event` type; every observation still reaches memory formation. It is not release calibration. The existing `.stub.json` and `.external-http.json` configurations cover smoke and full calibration respectively. Small pilot results determine the next preregistered sample plan; they do not establish general superiority.
 
-The Core fixture examples retained from previous revisions keep their original source/version identity. New validation evidence must name measurement revision 0.5.0 (see `examples/validation/measurement-0.5.0.json`); old reports require their matching executable bundle.
+The Core fixture examples retained from previous revisions keep their original source/version identity. New validation evidence must name the current measurement revision, 0.6.1 (see `examples/validation/measurement-0.6.1.json`); old reports require their matching executable bundle.
 
 Generate one Scenario Instance from a Program (seed 7, rung 1 = 20 interference events):
 

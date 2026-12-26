@@ -49,10 +49,10 @@ from paths import BASE, EXAMPLES, PROFILES, REPORT_SCHEMA_PATH, SCENARIO_SCHEMA_
 
 
 def test_version_constants_and_wire_schemas_validate_envelopes():
-    assert __version__ == "0.16.0"
-    assert MEASUREMENT_REVISION == "0.6.0"
-    assert PACK_REPORT_VERSION == "0.7.0"
-    assert BACKEND_REPORT_VERSION == "0.3.0"
+    assert __version__ == "0.16.1"
+    assert MEASUREMENT_REVISION == "0.6.1"
+    assert PACK_REPORT_VERSION == "0.7.1"
+    assert BACKEND_REPORT_VERSION == "0.3.1"
 
     agent_wire = json.loads((SCHEMAS / "wire" / "mib-agent-wire.schema.json").read_text())
     backend_wire = json.loads((SCHEMAS / "wire" / "mib-memory-backend-wire.schema.json").read_text())
@@ -409,7 +409,7 @@ def test_measurement_kernel_digest_decoupling_and_historical_report_verification
         schema=json.loads(SCENARIO_SCHEMA_PATH.read_text()),
         agent_factory=StructuredMemoryAgent,
     )
-    assert report["report_version"] == "0.7.0"
+    assert report["report_version"] == PACK_REPORT_VERSION
     assert report["evaluation_policy"]["measurement_kernel_digest"] == measurement_kernel_digest()
     validate_report(report, json.loads(REPORT_SCHEMA_PATH.read_text()))
     assert verify_score(report)["valid"] is True
@@ -551,7 +551,7 @@ if __name__ == "__main__":
     assert report["fairness_audit"]["checks"]["retry_rate_balanced"] is True
     assert set(report["reports"]) == {"B0", "B1", "B2", "B3", "candidate"}
     assert set(report["paired_comparisons"]) == {"B0", "B1", "B2", "B3"}
-    assert report["experiment_lock"]["condition_order_policy"] == "counterbalanced_latin_rotation_v1"
+    assert report["experiment_lock"]["condition_order_policy"] == "stratified_latin_rotation_v2"
     assert report["transfer_diagnostics"]["formation_efficiency_available"] is True
     assert "AO" in report["transfer_diagnostics"]["cells"]
 
@@ -571,9 +571,11 @@ def test_discourse_long_range_coreference_and_high_entropy_interference():
         txt = update_events[0]["content"].casefold()
         assert "earlier" in txt and not txt.startswith("actually, change that to")
 
-    # At count=220 (MIB-M+ scale), neutral distractors carry high-entropy tags preventing deduplication.
-    s_high = generate_instance("mib.recall.v1", 101, rung=1, ladder=[0, 220])
-    distractors = [e["content"] for e in s_high["timeline"] if e.get("stage") == "interference" and "#" in (e.get("content") or "")]
+    # High-entropy neutral distractors are an explicit Program parameter and defeat deduplication.
+    s_high = generate_instance("mib.recall.v1", 101, rung=1, ladder=[0, 220], parameters={"high_entropy_interference": True})
+    s_low = generate_instance("mib.recall.v1", 101, rung=1, ladder=[0, 220])
+    plain = {e.get("content") for e in s_low["timeline"]}
+    distractors = [e["content"] for e in s_high["timeline"] if e.get("stage") == "interference" and e.get("content") not in plain]
     assert len(distractors) >= 80
     assert len(distractors) == len(set(distractors))
 

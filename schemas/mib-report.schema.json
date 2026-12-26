@@ -28,7 +28,7 @@
       }
     },
     {
-      "if": {"properties": {"report_version": {"const": "0.7.0"}}},
+      "if": {"properties": {"report_version": {"enum": ["0.7.0", "0.7.1"]}}},
       "then": {
         "required": ["evaluation_policy"],
         "properties": {"evaluation_policy": {"required": ["measurement_kernel_digest", "runner_source_digest"]}}
@@ -1511,8 +1511,37 @@
               "type": "integer",
               "minimum": 1
             },
+            "states": {
+              "type": "array",
+              "description": "One entry per boundary under persisted_state. An oversize state is not restored.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "bytes",
+                  "restored"
+                ],
+                "properties": {
+                  "bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "tokens": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "restored": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
             "budget_exceeded": {
               "type": "boolean"
+            },
+            "token_counter": {
+              "type": "string",
+              "description": "Tokenizer implementation that decided max_persisted_tokens."
             }
           },
           "description": "Session boundaries of this run. Under persisted_state the Runner rebuilt the Agent and restored only persisted_bytes of state."
@@ -1759,6 +1788,10 @@
             },
             "budget_exceeded": {
               "type": "boolean"
+            },
+            "token_counter": {
+              "type": "string",
+              "description": "Tokenizer implementation that decided max_persisted_tokens."
             }
           },
           "description": "Session boundaries of this run. Under persisted_state the Runner rebuilt the Agent and restored only persisted_bytes of state."
@@ -2194,6 +2227,20 @@
         },
         "notes": {
           "type": "string"
+        },
+        "bins": {
+          "type": "array",
+          "description": "Reliability bins behind expected_calibration_error; the benchmark value pools them over canonical Instances.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["n", "confidence_sum", "accuracy_sum"],
+            "properties": {
+              "n": {"type": "integer", "minimum": 0},
+              "confidence_sum": {"type": "number", "minimum": 0},
+              "accuracy_sum": {"type": "number", "minimum": 0}
+            }
+          }
         }
       }
     },

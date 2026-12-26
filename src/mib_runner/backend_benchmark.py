@@ -19,7 +19,7 @@ from typing import Any
 
 from . import AGENT_PROTOCOL_V2, __version__
 from .adapter_contract import CONTRACT_VERSION, digest
-from .benchmark import build_pack_report, intervention_schedule, session_isolation_policy
+from .benchmark import build_pack_report, intervention_schedule, session_run_options
 from .checkpoint import CheckpointStore, execute_units
 from .episode import materialize_episode_plan
 from .experimental.transfer_diagnostics import DEFAULT_EPSILON, build_transfer_diagnostics
@@ -48,11 +48,13 @@ from .same_model_calibration import (
     memory_pressure,
     require_memory_pressure,
 )
-from .scoring import instance_key
+from .scoring import instance_key, rung_of_key
 from .tokenizer import DEFAULT_TOKENIZER, tokenizer_identity
 from .validation import load_json, validate_scenario
 
-REPORT_VERSION = "0.3.0"
+REPORT_VERSION = "0.3.1"
+MULTI_ARM_VERSIONS = ("0.3.0", REPORT_VERSION)
+ORDER_POLICY = "stratified_latin_rotation_v2"
 CONDITIONS = ("B0", "candidate")
 SUPPORTED_BASELINES = ("B0", "B1", "B2", "B3")
 
@@ -77,17 +79,14 @@ def backend_factory(spec: dict[str, Any]):
     transport = spec.get("transport")
     is_stdio = transport == "stdio" or (transport is None and "command" in spec)
     if is_stdio:
-        allowed = {
-            "transport", "command", "cwd", "env", "timeout_seconds",
-            "protocol_version", "max_transport_retries", "retry_backoff_s",
-        }
+        allowed = {"transport", "command", "env", "timeout_seconds", "protocol_version", "transport_retries"}
         if set(spec) - allowed:
             raise ValueError(f"unknown stdio memory_backend fields: {sorted(set(spec) - allowed)}")
         kwargs = {k: v for k, v in spec.items() if k != "transport"}
         return lambda: StdioMemoryBackend(**kwargs)
     allowed = {
         "transport", "base_url", "timeout_seconds", "api_key_env",
-        "allow_remote_http", "protocol_version", "max_transport_retries", "retry_backoff_s",
+        "allow_remote_http", "protocol_version", "transport_retries",
     }
     if set(spec) - allowed:
         raise ValueError(f"unknown http memory_backend fields: {sorted(set(spec) - allowed)}")
@@ -104,11 +103,32 @@ def backend_episode_plan(cfg, paths):
     )
 
 
-def _arm_order(arms: tuple[str, ...], index: int) -> list[str]:
-    if len(arms) == 2:
-        return list(arms if index % 2 == 0 else tuple(reversed(arms)))
-    offset = index % len(arms)
+def _rotated(arms: tuple[str, ...], offset: int) -> list[str]:
+    offset %= len(arms)
     return list(arms[offset:] + arms[:offset])
+
+
+def _arm_orders(arms: tuple[str, ...], units: list[tuple[str, str]], policy: str = ORDER_POLICY) -> list[list[str]]:
+    """Execution order of the arms for each (template_id, scenario_instance_id) unit.
+
+    The episode plan iterates rungs innermost, so rotating on the unit index
+    aliases arm position with rung whenever the ladder length and the arm count
+    share a factor: with three arms on a three-rung ladder the candidate always
+    ran last at one rung. Rotating on Program + rung + occurrence balances
+    position within every (Program, rung) cell instead.
+    """
+    if policy != ORDER_POLICY:
+        # Reports up to 0.3.0 rotated on the unit index.
+        return [_rotated(arms, index) for index in range(len(units))]
+    programs: dict[str, int] = {}
+    seen: dict[tuple[str, int], int] = defaultdict(int)
+    orders = []
+    for template_id, instance_id in units:
+        rung = int(rung_of_key(instance_id) or 0)
+        program = programs.setdefault(template_id, len(programs))
+        orders.append(_rotated(arms, program + rung + seen[(template_id, rung)]))
+        seen[(template_id, rung)] += 1
+    return orders
 
 
 def _backend_memory_pressure(cfg: dict[str, Any], templates: list[dict[str, Any]]) -> dict[str, Any]:
@@ -168,8 +188,10 @@ def _build_paired_comparisons(
                 )
                 entry["paired_ci"] = paired["paired_ci"]
                 entry["statistically_distinguishable"] = paired["statistically_distinguishable"]
-            except ValueError:
-                pass
+            except ValueError as exc:
+                # An interval that cannot be computed is reported as such; its
+                # silent absence would read as "not requested".
+                entry["paired_ci_unavailable"] = str(exc)
         comparisons[base] = entry
     return comparisons
 
@@ -224,10 +246,7 @@ def build_backend_lock(cfg, paths, descriptor, *, episode_plan=None):
     lock["backend_transport"] = sanitized_transport
     # Backend transport never stores secret tokens in the lock.
     lock["allowed_condition_differences"] = ["memory_backend", "memory_policy", "memory_context", "backend_internal_work_and_cost"]
-    lock["condition_order_policy"] = (
-        "two_arm_alternating_by_instance_repetition_v1"
-        if len(arms) == 2 else "counterbalanced_latin_rotation_v1"
-    )
+    lock["condition_order_policy"] = ORDER_POLICY
     lock["digest"] = digest(lock)
     return lock
 
@@ -273,7 +292,7 @@ def fairness_from_evidence(lock, calls, reports, preflight):
         for rows in calls.values()
         for r in rows
     )
-    if lock.get("version") == "0.3.0":
+    if lock.get("version") in MULTI_ARM_VERSIONS:
         retry_ok, _ = _retry_rates_balanced([_calls_retry_telemetry(calls.get(arm, [])) for arm in arms])
         checks["retry_rate_balanced"] = retry_ok
     keyed = {}
@@ -344,7 +363,7 @@ def _business_usage(calls):
 def verify_backend_report(report):
     errors = []
     ver = report.get("report_version")
-    if report.get("kind") != "MIBMemoryBackendReport" or ver not in {"0.1.0", "0.2.0", "0.2.1", REPORT_VERSION}:
+    if report.get("kind") != "MIBMemoryBackendReport" or ver not in {"0.1.0", "0.2.0", "0.2.1", *MULTI_ARM_VERSIONS}:
         return {"valid": False, "errors": ["unsupported memory backend report version"]}
     lock = report.get("experiment_lock", {})
     if "tokenizer_identity" in lock and lock["tokenizer_identity"] != tokenizer_identity(
@@ -380,7 +399,7 @@ def verify_backend_report(report):
     expected = fairness_from_evidence(lock, report.get("business_calls", {}), reports, report.get("preflight", {}))
     if report.get("fairness_audit") != expected:
         errors.append("fairness audit disagrees with runtime evidence")
-    if ver == "0.3.0" and expected_arms:
+    if ver in MULTI_ARM_VERSIONS and expected_arms:
         baselines = tuple(a for a in expected_arms if a != "candidate")
         settings = lock.get("execution") or {}
         expected_cmp = _build_paired_comparisons(
@@ -423,7 +442,12 @@ def verify_backend_report(report):
     if (
         len(units) != len(set(units))
         or set(units) != expected_units
-        or (expected_arms and any(s.get("order") != _arm_order(expected_arms, i) for i, s in enumerate(schedule)))
+        or (ver == REPORT_VERSION and lock.get("condition_order_policy") != ORDER_POLICY)
+        or (expected_arms and [s.get("order") for s in schedule] != _arm_orders(
+            expected_arms,
+            [(str(s.get("template_id")), str(s.get("scenario_instance_id"))) for s in schedule],
+            str(lock.get("condition_order_policy")),
+        ))
     ):
         errors.append("condition schedule differs from paired execution policy")
     if report.get("total_cost") is not None or report.get("accounting_complete") is not False:
@@ -470,12 +494,14 @@ def verify_backend_report(report):
             if child.get("validity", {}).get("runner_valid") is True:
                 session = child.get("session_isolation", {})
                 n = 1 + (session.get("boundaries", 0) if session.get("mode") == "persisted_state" else 0)
+                # An oversize state is dropped at its boundary, so that session starts without a restore.
+                kept = [s["restored"] for s in session.get("states", [])] or [True] * (n - 1)
                 if (
                     len(backend_ids) != n
                     or backend_ids[:1] != [run.get("backend_run_id")]
                     or [op.get("run_id") for op in operations if op.get("operation") == "reset"] != backend_ids
                     or [op.get("run_id") for op in operations if op.get("operation") == "close"] != backend_ids
-                    or [op.get("run_id") for op in operations if op.get("operation") == "restore"] != backend_ids[1:]
+                    or [op.get("run_id") for op in operations if op.get("operation") == "restore"] != [b for b, k in zip(backend_ids[1:], kept) if k]
                 ):
                     errors.append(f"{arm}: backend session lifecycle mismatch")
             for op in operations:
@@ -502,7 +528,7 @@ def verify_backend_report(report):
                             wire_tokens = is_v2 and lock["backend_descriptor"]["capabilities"].get("token_budget") is True
                             actual_char_cap = int(retrieval.get("limit_chars", -1))
                             actual_tok_cap = retrieval.get("limit_tokens")
-                            if multi_hop and ver == "0.3.0":
+                            if multi_hop and ver in MULTI_ARM_VERSIONS:
                                 if not (1 <= actual_char_cap <= requested_limit):
                                     raise ValueError("multi-hop char sub-budget out of range")
                                 if requested_tok is not None and wire_tokens:
@@ -540,7 +566,7 @@ def verify_backend_report(report):
                         or not isinstance(costs.get("unreported_stages"), list)
                     ):
                         errors.append(f"{arm}: invalid CostSummary")
-            cost_ids = backend_ids if ver in {"0.2.1", REPORT_VERSION} else backend_ids[-1:]
+            cost_ids = backend_ids if ver in {"0.2.1", *MULTI_ARM_VERSIONS} else backend_ids[-1:]
             if run.get("costs") != _episode_costs(operations, cost_ids):
                 errors.append(f"{arm}: cumulative costs must use the last snapshot of each backend session once")
     return {"valid": not errors, "verification_level": "backend_contract_and_full_child_scores", "errors": errors}
@@ -573,7 +599,7 @@ def run_backend_benchmark(
     if agent_cfg.get("max_memory_tokens") is not None and int(agent_cfg["max_memory_tokens"]) <= 0:
         raise ValueError("max_memory_tokens must be positive")
     profile = load_json(paths["profile"])
-    iso_policy = session_isolation_policy(profile)
+    session_options = session_run_options(profile)
     settings = cfg.get("execution") or {}
     baseline_arms = resolve_baseline_arms(settings)
     arms = (*baseline_arms, "candidate")
@@ -606,7 +632,7 @@ def run_backend_benchmark(
     def null_backend():
         return NullMemoryBackend(protocol_version=descriptor["protocol"], capabilities=descriptor["capabilities"])
 
-    if iso_policy == "persisted_state":
+    if session_options["session_isolation"] == "persisted_state":
         if descriptor["protocol"] != PROTOCOL_V2 or (descriptor.get("capabilities") or {}).get("persisted_state") is not True:
             raise ValueError("persisted_state session isolation requires mib-memory-backend/0.2 with capabilities.persisted_state=true")
     lock = build_backend_lock(cfg, paths, descriptor, episode_plan=(templates, planned_instances))
@@ -634,26 +660,25 @@ def run_backend_benchmark(
     schedule = []
     seeds = settings.get("instance_seeds", [101])
     include_interventions, skip_kinds = intervention_schedule(profile, {"capabilities": {"maintenance": True}})
-    units = []
-    index = 0
+    planned_units = []
     for scenario in planned_instances:
         inst = scenario.get("instantiation") or {}
-        seed = inst.get("seed", seeds[0])
         validation = validate_scenario(scenario, schema)
         if not validation.valid:
             raise ValueError(f"invalid scenario: {validation.errors}")
         for rep in range(repetitions):
-            order = _arm_order(arms, index)
-            sched_row = {
-                "scenario_instance_id": instance_key(scenario),
-                "template_id": inst.get("template_id", scenario["id"]),
-                "seed": seed,
-                "repetition": rep,
-                "order": list(order),
-            }
-            schedule.append(sched_row)
-            units.append((scenario, seed, rep, list(order)))
-            index += 1
+            planned_units.append((scenario, inst.get("template_id", scenario["id"]), inst.get("seed", seeds[0]), rep))
+    units = []
+    orders = _arm_orders(arms, [(template_id, instance_key(scenario)) for scenario, template_id, _, _ in planned_units])
+    for (scenario, template_id, seed, rep), order in zip(planned_units, orders):
+        schedule.append({
+            "scenario_instance_id": instance_key(scenario),
+            "template_id": template_id,
+            "seed": seed,
+            "repetition": rep,
+            "order": list(order),
+        })
+        units.append((scenario, seed, rep, list(order)))
 
     common_memory_cfg = {k: v for k, v in agent_cfg.items() if k not in {"system_prompt", "reasoning_policy"}}
 
@@ -700,7 +725,7 @@ def run_backend_benchmark(
                 skip_ablation_kinds=skip_kinds,
                 repetition=rep,
                 agent_seed=f"backend:{seed}:{rep}",
-                session_isolation=iso_policy,
+                **session_options,
             )
             unit_runs[arm].extend(runs)
             by_run_id: dict[str, list[SameModelAgent]] = {}
@@ -810,6 +835,7 @@ def run_backend_benchmark(
                             repetition=rep,
                             agent_seed=f"backend:{seed}:{rep}",
                             cells=cells,
+                            session_options=session_options,
                         )
                     )
             aa_runs = [r for r in all_runs["candidate"] if r["condition"] == "full"]
@@ -827,6 +853,10 @@ def run_backend_benchmark(
                 "formation_efficiency_available": has_ao and "AO" in cells,
                 "eligible_template_count": len(eligible),
                 "result": body,
+                # Diagnostic cells cost real model calls outside the paired arms.
+                "diagnostic_run_count": len(diag_runs),
+                "business_telemetry": diag_rec.summary(),
+                "verification_scope": "not_replayable: diagnostic runs are not retained, so verify_backend_report does not recompute this section",
             }
     finally:
         if owned:

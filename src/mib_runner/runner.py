@@ -26,7 +26,7 @@ from .adapter_contract import (
 from .evaluator import evaluate_emission_probe, evaluate_probe, oracle_match, recurrence_checks
 from .late_sampling import sample_probe_for_delivery
 from .scoring import CONDITION_BY_ABLATION_KIND, TWIN_CONDITIONS, instance_key, scenario_score_from_probes
-from .tokenizer import DEFAULT_TOKENIZER, count_tokens
+from .tokenizer import DEFAULT_TOKENIZER, count_tokens, tokenizer_identity
 from .transports import AgentTransportError
 from .types import ActStep, AgentAdapter, AgentOutput, Observation
 from .util import advance_iso_time, utc_now
@@ -298,6 +298,7 @@ class EpisodeRunner:
         if self.max_persisted_tokens is not None:
             self.session_state["max_persisted_tokens"] = self.max_persisted_tokens
             self.session_state["persisted_tokens"] = 0
+            self.session_state["token_counter"] = tokenizer_identity(self.budget_tokenizer)["implementation"]
         self.contract: dict[str, Any] = {
             "version": CONTRACT_VERSION,
             "required_capabilities": required_capabilities(scenario, session_isolation=session_isolation),
@@ -883,6 +884,11 @@ class EpisodeRunner:
                     f"(bytes={raw_bytes}/{self.max_persisted_bytes}, tokens={raw_tokens}/{self.max_persisted_tokens}); state dropped"
                 )
                 state = None
+            self.session_state.setdefault("states", []).append({
+                "bytes": raw_bytes,
+                **({"tokens": raw_tokens} if raw_tokens is not None else {}),
+                "restored": state is not None,
+            })
             self.close_agent()
             self.agent = self.agent_factory()
             self.invoke("reset", run_id=self.run_id, seed=self.seed, virtual_time=self.virtual_time)
@@ -1070,7 +1076,7 @@ class EpisodeRunner:
             ),
             "repetition": self.repetition,
             "agent_seed": self.seed,
-            **({"session_isolation": dict(self.session_state)} if self.session_state["boundaries"] else {}),
+            **({"session_isolation": copy.deepcopy(self.session_state)} if self.session_state["boundaries"] else {}),
             "status": status,
             "started_at": self.started,
             "completed_at": completed,

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .benchmark import build_instance_aggregate, session_isolation_policy, validate_causal_pairs
+from .benchmark import build_instance_aggregate, session_run_options, validate_causal_pairs
 from .checkpoint import CheckpointStore, execute_units
 from .episode import validate_seeds
 from .calibration import DEFAULT_THRESHOLDS, _baseline_stat, _metric, _recommend, load_private_templates
@@ -431,7 +431,7 @@ def _run_interleaved_full(
     global_recorders: dict[str, InvocationRecorder] | None = None,
     max_concurrency: int = 1,
     checkpoint: CheckpointStore | None = None,
-    session_isolation: str = "acknowledged",
+    session_options: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, list[dict[str, Any]]]], dict[tuple[Any, ...], dict[str, Any]], list[dict[str, Any]]]:
     template_by_id = {t["id"]: t for t in templates}
     raw: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: {bid: [] for bid in CONDITIONS})
@@ -468,7 +468,7 @@ def _run_interleaved_full(
                 include_ablations=False,
                 repetition=rep,
                 agent_seed=paired_agent_seed,
-                session_isolation=session_isolation,
+                **(session_options or {}),
             )
             full = next(r for r in runs if r["condition"] == "full")
             unit_fulls[bid] = full
@@ -534,7 +534,7 @@ def _run_causal_from_paired_b3(
     b3_recorder: InvocationRecorder | None = None,
     max_concurrency: int = 1,
     checkpoint: CheckpointStore | None = None,
-    session_isolation: str = "acknowledged",
+    session_options: dict[str, Any] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     units: list[tuple[str, Any, int, dict[str, Any]]] = []
     for t in templates:
@@ -556,7 +556,7 @@ def _run_causal_from_paired_b3(
             full = run_condition(
                 scenario=instance, agent=active_factory(), condition="full", repetition=rep,
                 agent_seed=f"same-model:{seed}:{rep}",
-                agent_factory=active_factory, session_isolation=session_isolation,
+                agent_factory=active_factory, **(session_options or {}),
             )
         runs = [full]
         for a in instance.get("ablations", []):
@@ -568,7 +568,7 @@ def _run_causal_from_paired_b3(
                 repetition=rep,
                 agent_seed=f"same-model:{seed}:{rep}",
                 agent_factory=active_factory,
-                session_isolation=session_isolation,
+                **(session_options or {}),
             ))
         validate_causal_pairs(runs)
         aggregate = build_instance_aggregate(instance, runs)
@@ -601,7 +601,7 @@ def _run_transfer_cells(
     recorder: InvocationRecorder, checkpoint: CheckpointStore | None, max_concurrency: int,
     seeds: list[int | str], repetitions: int, full_runs: dict[tuple[Any, ...], dict[str, Any]],
     cells: tuple[str, ...],
-    session_isolation: str = "acknowledged",
+    session_options: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Run the optional T cells for eligible Templates only.
 
@@ -629,9 +629,10 @@ def _run_transfer_cells(
         if full is None:
             full = run_condition(scenario=instance, agent=make_agent(local), condition="full",
                                  repetition=rep, agent_seed=agent_seed,
-                                 agent_factory=lambda: make_agent(local), session_isolation=session_isolation)
+                                 agent_factory=lambda: make_agent(local), **(session_options or {}))
         diagnostics = run_transfer_matrix(scenario=instance, agent_factory=lambda: make_agent(local),
-                                          repetition=rep, agent_seed=agent_seed, cells=cells)
+                                          repetition=rep, agent_seed=agent_seed, cells=cells,
+                                          session_options=session_options)
         return {"full": full, "diagnostics": diagnostics, "rows": local.rows, "memory": local.memory_selection}
 
     outputs = execute_units(units, run_unit, unit_key_fn=lambda u: f"transfer:{u[0]}:{u[1]}:{u[2]}",
@@ -916,7 +917,7 @@ def run_same_model_calibration(
     experiment_lock = build_experiment_lock(cfg, paths)
     schema = load_json(paths["scenario_schema"])
     profile = load_json(paths["profile"])
-    iso_policy = session_isolation_policy(profile)
+    session_options = session_run_options(profile)
     templates = load_experiment_templates(paths)
     system_prompt = load_prompt(paths["system_prompt"])
     reasoning_policy = load_prompt(paths["reasoning_policy"])
@@ -989,7 +990,7 @@ def run_same_model_calibration(
             global_recorders=recorders,
             max_concurrency=max_concurrency,
             checkpoint=store,
-            session_isolation=iso_policy,
+            session_options=session_options,
         )
         causal = _run_causal_from_paired_b3(
             templates=templates, schema=schema, factory=factories["B3"], seeds=cseeds,
@@ -998,7 +999,7 @@ def run_same_model_calibration(
             b3_recorder=recorders["B3"],
             max_concurrency=max_concurrency,
             checkpoint=store,
-            session_isolation=iso_policy,
+            session_options=session_options,
         )
         transfer_spec = dict(cal_cfg.get("transfer_diagnostics") or {})
         transfer_body = None
@@ -1011,7 +1012,7 @@ def run_same_model_calibration(
                 templates=templates, schema=schema, make_agent=lambda rec: _build_agent("B3", rec),
                 recorder=recorders["B3"], checkpoint=store, max_concurrency=max_concurrency,
                 seeds=tseeds, repetitions=treps, full_runs=full_runs, cells=cells,
-                session_isolation=iso_policy,
+                session_options=session_options,
             )
             transfer_body = build_transfer_diagnostics(
                 templates=eligible, runs=aa_runs, diagnostic_runs=diagnostic_runs,
@@ -1066,7 +1067,7 @@ def run_same_model_calibration(
                                for p in instance['probes']}
                 run = run_condition(scenario=instance, agent=make_ref_agent(), condition='full', repetition=rep,
                                     agent_seed=f'same-model:{seed}:{rep}', pre_probe_injections=support,
-                                    agent_factory=make_ref_agent, session_isolation=iso_policy)
+                                    agent_factory=make_ref_agent, **session_options)
                 return {"run": run, "rows": local.rows, "memory": local.memory_selection}
 
             units = []

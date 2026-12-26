@@ -7,12 +7,9 @@ state snapshots, and AO artifact introspection), and manages its lifecycle.
 """
 from __future__ import annotations
 
-import collections
 import copy
 import json
 import os
-import select
-import threading
 import time
 import urllib.parse
 import urllib.request
@@ -21,14 +18,13 @@ from dataclasses import asdict
 from typing import Any, Protocol
 
 from .adapter_contract import AdapterLifecycleError, digest, require_accepted
-from .sandbox import SandboxPolicy, SandboxProcess, spawn_sandboxed_stdio
+from .sandbox import SandboxPolicy
 from .tokenizer import DEFAULT_TOKENIZER, count_tokens
 from .transports import (
     AgentTransportError,
     MAX_HTTP_RESPONSE_BYTES,
-    MAX_RESPONSE_CHARS,
-    MAX_STDERR_TAIL_CHARS,
     PROTOCOL_IDENTITY_FIELDS,
+    StdioJsonlChannel,
     _NoRedirectHandler,
     _check_response,
 )
@@ -114,7 +110,14 @@ def validate_retrieval(
     if limit_chars is not None and sum(len(i["content"]) for i in result["items"]) > limit_chars:
         raise AgentTransportError("retrieve exceeded its requested content budget")
     if limit_tokens is not None:
-        total_toks = sum(count_tokens(i["content"], tokenizer) for i in result["items"])
+        # ``o200k_base`` names an encoding with two sanctioned counters: the exact
+        # one and the zero-dependency reference estimator of the SDKs. They can
+        # differ by a token or two, so a backend honest under either is conformant.
+        # The final prompt is still cut with the evaluator's own counter.
+        total_toks = min(
+            sum(count_tokens(i["content"], tokenizer, force_reference=reference) for i in result["items"])
+            for reference in (False, True)
+        )
         if total_toks > limit_tokens:
             raise AgentTransportError("retrieve exceeded its requested token budget")
     return result
@@ -354,7 +357,9 @@ class _WireMemoryBackendCommon:
                     desc = check_backend_descriptor(self._call("describe", describe=True, protocol_override=PROTOCOL_V2))
                     self._negotiated_protocol = desc["protocol"]
                     self._descriptor = desc
-                except Exception:
+                except Exception as exc:
+                    if isinstance(exc.__cause__, TimeoutError):
+                        raise   # a slow backend is not a v0.1 backend
                     desc = check_backend_descriptor(self._call("describe", describe=True, protocol_override=PROTOCOL))
                     self._negotiated_protocol = desc["protocol"]
                     self._descriptor = desc
@@ -577,57 +582,20 @@ class StdioMemoryBackend(_WireMemoryBackendCommon):
         self._negotiated_protocol = PROTOCOL_V2 if protocol_version == "auto" else protocol_version
         self.persistent = bool(persistent)
         self.transport_retries = int(transport_retries)
-        self.sandbox: SandboxProcess = spawn_sandboxed_stdio(self.command, policy=sandbox_policy, env=env, stage=stage)
-        self.proc = self.sandbox.process
+        self.channel = StdioJsonlChannel(
+            self.command, label="MemoryBackend", timeout_seconds=self.timeout_seconds,
+            sandbox_policy=sandbox_policy, env=env, stage=stage,
+        )
+        self.sandbox = self.channel.sandbox
+        self.proc = self.channel.proc
         self.run_id = None
         self.operations: list[dict[str, Any]] = []
         self.last_costs = None
         self._descriptor = None
         self._closed = False
-        self._stderr_tail: collections.deque[str] = collections.deque()
-        self._stderr_len = 0
-        self._stderr_lock = threading.Lock()
-        if self.proc.stderr is not None:
-            threading.Thread(target=self._drain_stderr, daemon=True).start()
-
-    def _drain_stderr(self) -> None:
-        stream = self.proc.stderr
-        if stream is None:
-            return
-        try:
-            for chunk in iter(lambda: stream.read(4096), ""):
-                if not chunk:
-                    break
-                with self._stderr_lock:
-                    self._stderr_tail.append(chunk)
-                    self._stderr_len += len(chunk)
-                    while self._stderr_len > MAX_STDERR_TAIL_CHARS and self._stderr_tail:
-                        self._stderr_len -= len(self._stderr_tail.popleft())
-        except Exception:
-            return
-
-    def _stderr_snapshot(self) -> str:
-        with self._stderr_lock:
-            return "".join(self._stderr_tail)[-2000:]
 
     def _transport_exchange(self, *, operation: str, proto: str, request: dict[str, Any], describe: bool) -> bytes:
-        if self.proc.poll() is not None:
-            raise AgentTransportError(f"stdio MemoryBackend exited with code {self.proc.returncode}: {self._stderr_snapshot()}")
-        line = json.dumps(request, separators=(",", ":"), ensure_ascii=False)
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(line + "\n")
-        self.proc.stdin.flush()
-        if hasattr(self.proc.stdout, "fileno"):
-            ready, _, _ = select.select([self.proc.stdout], [], [], self.timeout_seconds)
-            if not ready:
-                self.sandbox.terminate()
-                raise TimeoutError(f"stdio MemoryBackend timed out after {self.timeout_seconds}s")
-        response_line = self.proc.stdout.readline(MAX_RESPONSE_CHARS)
-        if not response_line:
-            raise AgentTransportError(f"stdio MemoryBackend closed output: {self._stderr_snapshot()}")
-        if not response_line.endswith("\n") and len(response_line) >= MAX_RESPONSE_CHARS:
-            raise AgentTransportError(f"stdio MemoryBackend response exceeded {MAX_RESPONSE_CHARS} characters")
-        return response_line.encode("utf-8")
+        return self.channel.exchange(request)
 
     def close(self):
         try:

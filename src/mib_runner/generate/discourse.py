@@ -15,6 +15,10 @@ from typing import Any
 from .pools import ATTRIBUTES
 
 DISCOURSE_MODES = frozenset({"sentence", "coreference", "meeting_notes"})
+# Rendering revision of the non-default modes, recorded on every Instance they
+# touch. 0.6.0 introduced topic-anchored long-range anaphora, so the same Program
+# version and seed read differently from Instances without this field.
+DISCOURSE_REVISION = "0.6.0"
 
 _COREF_TEMPLATES: dict[str, tuple[str, ...]] = {
     "update": (

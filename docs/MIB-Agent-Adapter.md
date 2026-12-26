@@ -1,7 +1,7 @@
 # MIB Agent Adapter Specification (`mib-agent/0.2` & `0.1`)
 
 **Protocol Identifiers:** `mib-agent/0.2` (current), `mib-agent/0.1` (supported legacy)  
-**Implementation:** 0.16.0 | **Measurement Revision:** 0.6.0  
+**Implementation:** 0.16.1 | **Measurement Revision:** 0.6.1  
 **Machine-Readable Wire Schema:** [`schemas/wire/mib-agent-wire.schema.json`](../schemas/wire/mib-agent-wire.schema.json)  
 **Normative Evaluation Contract:** [`docs/MIB-Specification.md`](MIB-Specification.md)
 
@@ -83,7 +83,8 @@ Responses MUST echo `protocol`, `run_id`, and `request_id` verbatim. Optional cu
 
 - The Runner launches the submission command inside the reference Linux namespace/`bwrap`/cgroups v2 sandbox and writes one UTF-8 JSON request per newline to `stdin`.
 - The Agent writes exactly one UTF-8 JSON response line per request to `stdout` and flushes immediately. Diagnostic logs MUST go to `stderr`, never `stdout`.
-- Auto-negotiation (`protocol_version: "auto"`): the Runner probes `describe` with `mib-agent/0.2` and transparently falls back to `mib-agent/0.1` if the Agent declares `mib-agent/0.1`.
+- Auto-negotiation (`protocol_version: "auto"`): the Runner probes `describe` with `mib-agent/0.2` and falls back to `mib-agent/0.1` if the Agent rejects the probe or declares `mib-agent/0.1`.
+- The timeout covers writing the request and reading the complete response line. A partial line does not extend it, and a timeout ends the process.
 
 ### 2.3 HTTP Transport
 
@@ -208,7 +209,7 @@ All lifecycle acknowledgements (`reset`, `observe`, `maintain`, `session_boundar
   - Negation or multi-candidate hedging (e.g., `"Blue Annex or Green Annex"`, `"not Blue Annex"`) fails exact scalar matching.
   - When `status` is `"unknown"` (or `type == "abstention"`), `value.value` MUST be `null` or `"unknown"`; asserting a concrete value alongside `"unknown"` fails with `false_certainty`.
   - Under `disclosure_scope: "withdrawn"`, a retracted value appearing anywhere in `content`, `value`, or `attribution` fails the Probe (`stale_memory_adoption`).
-  - Pack reports (`0.7.0`) report decoupled `value_accuracy`, `epistemic_status_accuracy`, `epistemic_calibration_brier`, and 10-bin `expected_calibration_error` (ECE) alongside the Probe score.
+  - Pack reports (`0.7.0` and later) report decoupled `value_accuracy`, `epistemic_status_accuracy`, `epistemic_calibration_brier`, and 10-bin `expected_calibration_error` (ECE) alongside the Probe score. Pack-level ECE pools the answers of all canonical Instances.
 
 ### 4.4 `act` (Runner-Managed Tool Loop)
 
@@ -247,13 +248,13 @@ All lifecycle acknowledgements (`reset`, `observe`, `maintain`, `session_boundar
   2. The Runner closes and discards the current Agent instance, constructs a fresh Agent instance, calls `reset`, and (if `persisted_state` is non-null and within budget) calls `restore` with `body: {"state": "<string>"}`.
 - **Persistent storage budgets (`max_persisted_bytes` / `max_persisted_tokens`):**
   - Profiles (such as `MIB-Core-0.3-Session-Budgeted-Dev`) may cap the serialized `persisted_state` in UTF-8 bytes and/or `o200k_base` tokens (`mib_runner.tokenizer`).
-  - If `persisted_state` exceeds either cap, the Runner records `session_isolation.budget_exceeded: true` and a run warning, drops the oversize dump (rebuilding the post-boundary session empty rather than invalidating the run as an infrastructure error), and tags subsequent failed Probes with `storage_budget_exceeded`. Raw-transcript dumping therefore fails cognitively under budgeted persistence while consolidated semantic state succeeds.
+  - If `persisted_state` exceeds either cap, the Runner records `session_isolation.budget_exceeded: true`, the state size with `restored: false`, and a run warning, drops the oversize dump (rebuilding the post-boundary session empty rather than invalidating the run as an infrastructure error), and tags subsequent failed Probes with `storage_budget_exceeded`. Raw-transcript dumping therefore fails cognitively under budgeted persistence while consolidated semantic state succeeds.
 
 ### 4.7 `close`
 
 - **Request `body`:** `{"reason": "run_complete"}`
 - **Response `body`:** `{"closed": true}`
-- Releases run-scoped resources. In `0.7.0` pack reports, every valid run requires ordered lifecycle receipts from `describe` and `reset` through `close`.
+- Releases run-scoped resources. In pack reports from `0.7.0`, every valid run requires ordered lifecycle receipts from `describe` and `reset` through `close`.
 
 ---
 

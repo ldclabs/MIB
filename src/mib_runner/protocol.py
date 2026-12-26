@@ -132,6 +132,11 @@ class AgentHost:
     def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         try:
             op = request.get("operation")
+            if request.get("protocol") not in (None, *SUPPORTED_PROTOCOLS):
+                return error_response(
+                    request, "unsupported_protocol", f"unsupported protocol: {request.get('protocol')!r}",
+                    default_protocol=self.default_protocol,
+                )
             if op == "describe":
                 return ok_response(request, self.descriptor, default_protocol=self.default_protocol)
             run_id = request.get("run_id")

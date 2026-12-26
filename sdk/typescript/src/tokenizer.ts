@@ -1,14 +1,21 @@
 /**
  * Zero-dependency deterministic o200k_base reference token counter and budget clipper.
- * Aligned byte-for-byte with `mib_runner.tokenizer._reference_o200k_count` (`o200k_base@mib-ref-v1`).
+ * Returns the same counts as `mib_runner.tokenizer._reference_o200k_count` (`o200k_base@mib-ref-v1`).
  */
 import type { MemoryItem } from "./types.js";
 
 export const DEFAULT_TOKENIZER = "o200k_base";
 export const REFERENCE_TOKENIZER_ID = "o200k_base@mib-ref-v1";
 
-const O200K_REF_PATTERN =
-  /(?:'(?:[sSdDmMtT]|ll|ve|re))| ?[A-Za-z]+|[0-9]{1,3}|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]| ?[^\sA-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+|\s+(?!\S)|\s+/gu;
+// Python's `\s`, spelled out: ECMAScript's class adds U+FEFF and lacks
+// U+001C-U+001F and U+0085, which would make the two SDKs count differently.
+const WS = "\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const CJK = "\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff\\u3040-\\u30ff\\uac00-\\ud7af";
+const O200K_REF_PATTERN = new RegExp(
+  `(?:'(?:[sSdDmMtT]|ll|ve|re))| ?[A-Za-z]+|[0-9]{1,3}|[${CJK}]| ?[^${WS}A-Za-z0-9${CJK}]+|[${WS}]+(?![^${WS}])|[${WS}]+`,
+  "gu"
+);
+const WHITESPACE_RUN = new RegExp(`^[${WS}]+$`, "u");
 
 function isAsciiAlpha(s: string): boolean {
   if (!s) return false;
@@ -59,7 +66,7 @@ export function countTokens(text: string, tokenizer: string = DEFAULT_TOKENIZER)
       total += 1;
       continue;
     }
-    if (/^\s+$/u.test(piece)) {
+    if (WHITESPACE_RUN.test(piece)) {
       total += Math.max(1, Math.ceil(piece.length / 4));
       continue;
     }

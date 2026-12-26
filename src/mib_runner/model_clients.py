@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import collections
 import json
 import math
 import os
-import select
 import subprocess
 import threading
 import time
@@ -14,7 +12,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
-MAX_SUBPROCESS_RESPONSE_CHARS = 8 * 1024 * 1024
+from .jsonl_pipe import JsonlPipe
+
 RETRYABLE_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 TOKEN_BREAKDOWN_FIELDS = (
     "uncached_input_tokens",
@@ -366,51 +365,15 @@ class SubprocessJsonlModelClient:
             env=child_env,
         )
         self._lock = threading.Lock()
-        # stderr must be drained continuously: a chatty local model server fills
-        # the pipe buffer and blocks while we block reading stdout, deadlocking
-        # a multi-thousand-call calibration run.
-        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=256)
-        if self.proc.stderr is not None:
-            threading.Thread(target=self._drain_stderr, daemon=True).start()
-
-    def _drain_stderr(self) -> None:
-        stream = self.proc.stderr
-        if stream is None:
-            return
-        try:
-            for line in stream:
-                self._stderr_tail.append(line)
-        except Exception:
-            return
-
-    def _stderr_snapshot(self) -> str:
-        return "".join(self._stderr_tail)[-2000:]
+        self.pipe = JsonlPipe(self.proc, label="model subprocess", timeout_seconds=self.timeout_s)
 
     def identity(self) -> dict[str, Any]:
         return {"client": "subprocess_jsonl", "model_id": self.model_id, "command": self.command}
 
     def complete(self, *, messages: list[dict[str, str]], parameters: dict[str, Any], request_id: str) -> ModelCompletion:
-        if not self.proc.stdin or not self.proc.stdout:
-            raise RuntimeError("model subprocess pipes unavailable")
         req = {"model": self.model_id, "messages": messages, "parameters": parameters, "request_id": request_id}
         with self._lock:
-            if self.proc.poll() is not None:
-                raise RuntimeError(
-                    f"model subprocess exited with code {self.proc.returncode}: {self._stderr_snapshot()}"
-                )
-            self.proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
-            self.proc.stdin.flush()
-            # Bounded wait: a wedged local model server must fail the run rather
-            # than hang it forever.
-            if hasattr(self.proc.stdout, "fileno"):
-                ready, _, _ = select.select([self.proc.stdout], [], [], self.timeout_s)
-                if not ready:
-                    raise TimeoutError(f"model subprocess timed out after {self.timeout_s}s")
-            line = self.proc.stdout.readline(MAX_SUBPROCESS_RESPONSE_CHARS)
-        if not line:
-            raise RuntimeError(f"model subprocess exited without response: {self._stderr_snapshot()}")
-        if not line.endswith("\n") and len(line) >= MAX_SUBPROCESS_RESPONSE_CHARS:
-            raise RuntimeError(f"model subprocess response exceeded {MAX_SUBPROCESS_RESPONSE_CHARS} characters")
+            line = self.pipe.exchange(req)
         out = json.loads(line)
         if "error" in out:
             raise RuntimeError(f"model subprocess error: {out['error']}")
@@ -426,15 +389,7 @@ class SubprocessJsonlModelClient:
                     self.proc.stdin.flush()
             except Exception:
                 pass
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=2)
-            except Exception:
-                self.proc.kill()
-                try:
-                    self.proc.wait(timeout=2)
-                except Exception:
-                    pass
+            self.pipe.terminate()
 
 
 class DeterministicStubModelClient:

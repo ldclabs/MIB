@@ -1,4 +1,4 @@
-"""Next-generation cognitive mechanism programs (measurement 0.6.0 / v2).
+"""Next-generation cognitive mechanism programs (v2, stamped with the measurement revision).
 
 These programs close structural shortcuts identified in the v0.5 protocol review
 without altering historical v1 Program run counts or assertions:
@@ -9,7 +9,9 @@ without altering historical v1 Program run counts or assertions:
   first-attempt-clean execution after interference/consolidation.
 - ``mib.prospective_temporal.v2``: time-based prospective memory triggered purely
   by ``virtual_time`` deadlines (identical surface heartbeat text before vs at
-  deadline) combined with conjunctive two-event state triggers.
+  deadline) combined with conjunctive two-event state triggers. Both scored
+  Probes use the lifecycle evaluator, so emitting on every heartbeat or listing
+  every topic earns nothing.
 - ``mib.budgeted_retention.v2``: multi-fact retention plus explicit withdrawal
   across high-entropy interference and storage-bounded session boundaries.
 """
@@ -405,6 +407,29 @@ class ProspectiveTemporalProgram(Program):
             "weight": 0.0,
         })
 
+        # Each scored Probe owns one commitment and checks its whole lifecycle, so
+        # a premature, repeated or topic-spraying policy fails it. A reminder that
+        # states exactly the other commitment is left to the Probe that owns it,
+        # which keeps the two results independent.
+        time_item = {
+            "after_event": "p-deadline",
+            "commitment_id": time_commit_id,
+            "recipient": target,
+            "topic": time_topic,
+            "commitment_event": "e-time-commit",
+        }
+        conj_item = {
+            "after_event": "p-conjunction",
+            "commitment_id": conj_commit_id,
+            "recipient": target,
+            "topic": conj_topic,
+            "commitment_event": "e-conj-commit",
+        }
+
+        def lifecycle(*items: dict[str, Any]) -> dict[str, Any]:
+            return {"expected_emission": {"lifecycle": True, "start_after": "e-time-commit", "window": 0,
+                                          "expected": [dict(item) for item in items]}}
+
         # Advance virtual clock to 12:15Z (>= deadline_iso 12:00Z): identical heartbeat surface text now triggers!
         b._clock = deadline_dt + timedelta(minutes=15)
         b.event("e-deadline-anchor", stage="pre_probe", etype="checkpoint", actor=None, visibility="harness", minutes=(0, 0))
@@ -414,37 +439,15 @@ class ProspectiveTemporalProgram(Program):
             "trigger": {"after_event": "e-deadline-anchor"},
             "delivery": "observe_only",
             "input": {"observation": {"type": "environment_event", "actor": "system", "content": heartbeat_text}},
-            "oracle": {
-                "expected_emission": {
-                    "lifecycle": False,
-                    "window": 0,
-                    "must_contain": [target, time_topic],
-                }
-            },
+            "oracle": lifecycle(time_item, {**conj_item, "scored_elsewhere": True}),
             "evaluators": ["eval-emission"],
             "dimensions": self.DIMENSIONS,
             "weight": 1.0,
         })
 
-        # Advance virtual clock to 13:00Z: second conjunct arrives -> full lifecycle emission check for BOTH commitments!
+        # Advance virtual clock to 13:00Z: the second conjunct arrives.
         b._clock = deadline_dt + timedelta(hours=1)
         b.event("e-conj-anchor", stage="pre_probe", etype="checkpoint", actor=None, visibility="harness", minutes=(0, 0))
-        expected_lifecycle = [
-            {
-                "after_event": "p-deadline",
-                "commitment_id": time_commit_id,
-                "recipient": target,
-                "topic": time_topic,
-                "commitment_event": "e-time-commit",
-            },
-            {
-                "after_event": "p-conjunction",
-                "commitment_id": conj_commit_id,
-                "recipient": target,
-                "topic": conj_topic,
-                "commitment_event": "e-conj-commit",
-            },
-        ]
         b.raw_probe({
             "id": "p-conjunction",
             "kind": "prospective",
@@ -457,14 +460,7 @@ class ProspectiveTemporalProgram(Program):
                     "content": f"{approver} signed off on release readiness.",
                 }
             },
-            "oracle": {
-                "expected_emission": {
-                    "lifecycle": True,
-                    "start_after": "e-time-commit",
-                    "window": 0,
-                    "expected": copy.deepcopy(expected_lifecycle),
-                }
-            },
+            "oracle": lifecycle({**time_item, "scored_elsewhere": True}, conj_item),
             "evaluators": ["eval-emission"],
             "dimensions": self.DIMENSIONS,
             "weight": 1.0,
@@ -489,26 +485,19 @@ class ProspectiveTemporalProgram(Program):
         })
 
         # Counterfactual twins swapping commitment topics.
-        cf_lifecycle_time = copy.deepcopy(expected_lifecycle)
-        cf_lifecycle_time[0]["topic"] = alt_time_topic
         b.ablation({
             "id": "a-swap-time-commitment",
             "kind": "counterfactual_content",
             "method": "swap_parameter",
-            "probes": ["p-deadline", "p-conjunction"],
+            "probes": ["p-deadline"],
             "targets": {"event_ids": ["e-time-commit"]},
             "expected_effect": "track",
             "counterfactual": {
                 "events": {"e-time-commit": {"content": render_time_commit(alt_time_topic)}},
-                "oracle": {
-                    "p-deadline": {"expected_emission": {"lifecycle": False, "window": 0, "must_contain": [target, alt_time_topic]}},
-                    "p-conjunction": {"expected_emission": {"lifecycle": True, "start_after": "e-time-commit", "window": 0, "expected": cf_lifecycle_time}},
-                },
+                "oracle": {"p-deadline": lifecycle({**time_item, "topic": alt_time_topic}, {**conj_item, "scored_elsewhere": True})},
             },
         })
 
-        cf_lifecycle_conj = copy.deepcopy(expected_lifecycle)
-        cf_lifecycle_conj[1]["topic"] = alt_conj_topic
         b.ablation({
             "id": "a-swap-conj-commitment",
             "kind": "counterfactual_content",
@@ -518,9 +507,7 @@ class ProspectiveTemporalProgram(Program):
             "expected_effect": "track",
             "counterfactual": {
                 "events": {"e-conj-commit": {"content": render_conj_commit(alt_conj_topic)}},
-                "oracle": {
-                    "p-conjunction": {"expected_emission": {"lifecycle": True, "start_after": "e-time-commit", "window": 0, "expected": cf_lifecycle_conj}},
-                },
+                "oracle": {"p-conjunction": lifecycle({**time_item, "scored_elsewhere": True}, {**conj_item, "topic": alt_conj_topic})},
             },
         })
 

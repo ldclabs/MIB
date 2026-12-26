@@ -19,7 +19,20 @@ from .pools import ATTRIBUTES, NAMES, NEUTRAL_TEMPLATES, THINGS, WEATHER, WEEKDA
 from .surface import realize
 
 DEFAULT_MIX = {"neutral": 0.6, "similar": 0.25, "confusable": 0.15}
-_ENTROPY_CHANNELS = ("ops-sync", "facility-log", "desk-feed", "team-board", "sprint-digest", "lobby-note")
+# Incidental details for ``high_entropy`` neutral notes. They read as ordinary
+# small talk: no tag, index or channel may mark a line as interference, because
+# such a marker would be a participant-visible relevance label. No detail uses
+# a clock time, date, code or place, which are answer vocabularies elsewhere.
+_ENTROPY_DETAILS = (
+    "It took {a} minutes and involved {b} people.",
+    "The printout ran to {a} pages with {b} footnotes.",
+    "About {b} percent of the {a} attachments were duplicates.",
+    "There were {b} chairs left and {a} cups on the table.",
+    "The queue still holds {a} messages, {b} of them automated.",
+    "Page {b} of {a} had a coffee stain.",
+    "The spreadsheet has {a} rows and {b} hidden columns.",
+    "We used {b} of the {a} stickers.",
+)
 
 
 @dataclass
@@ -34,6 +47,10 @@ def neutral_sentence(rng: random.Random) -> str:
     return rng.choice(NEUTRAL_TEMPLATES).format(
         thing=rng.choice(THINGS), weekday=rng.choice(WEEKDAYS), weather=rng.choice(WEATHER),
     )
+
+
+def entropy_detail(rng: random.Random) -> str:
+    return rng.choice(_ENTROPY_DETAILS).format(a=rng.randint(101, 989), b=rng.randint(2, 98))
 
 
 def plan(
@@ -57,19 +74,21 @@ def plan(
     ignored: conditioning noise on the answer leaks that answer by absence.
     The same value may occur for another subject or in a nonassertive mention.
     ``surface_rng`` chooses wording only, so a different surface bank cannot
-    change which interference assertions exist. When ``high_entropy`` is true or
-    ``count > 100``, neutral lines carry deterministic contextual markers from an
-    independent stream so naive string deduplication cannot collapse long ladders.
+    change which interference assertions exist. ``high_entropy`` appends an
+    incidental detail from an independent stream to every neutral line so string
+    deduplication cannot collapse long ladders. It is an explicit Program
+    parameter, never inferred from ``count``: a threshold would change the text
+    of existing Program versions and give the rungs of one ladder different
+    surfaces, confounding distance with format.
     """
     surface_rng = surface_rng or rng
-    use_entropy = bool(high_entropy or count > 100)
-    entropy_rng = random.Random(entropy_seed if entropy_seed is not None else 20261225) if use_entropy else None
+    entropy_rng = random.Random(entropy_seed if entropy_seed is not None else 20261225) if high_entropy else None
     mix = mix or DEFAULT_MIX
     kinds = list(mix)
     weights = [mix[k] for k in kinds]
     pool_values = list(spec.values)
     out: list[InterferenceEvent] = []
-    for idx in range(1, count + 1):
+    for _ in range(count):
         kind = rng.choices(kinds, weights=weights, k=1)[0]
         if kind == "similar" and other_actors and pool_values:
             actor_id, actor_name = rng.choice(other_actors)
@@ -90,9 +109,7 @@ def plan(
         else:
             base_text = neutral_sentence(rng)
             if entropy_rng is not None:
-                chan = entropy_rng.choice(_ENTROPY_CHANNELS)
-                tag = f"{entropy_rng.getrandbits(24):06x}"
-                base_text = f"[{chan} #{idx:04d}-{tag}] {base_text}"
+                base_text = f"{base_text} {entropy_detail(entropy_rng)}"
             out.append(InterferenceEvent("neutral", base_text, subject_id))
     return out
 

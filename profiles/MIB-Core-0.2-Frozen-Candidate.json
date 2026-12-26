@@ -2,23 +2,23 @@
   "mib": "0.2",
   "kind": "BenchmarkProfile",
   "id": "MIB-Core-0.2-Frozen-Candidate",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "High-power generated MIB-Core frozen candidate at MIB-M distance (0 / 100 / 1000 interference events, capability read at rung 2): seven programs across 12 independent seeds with stratified paired permutation inference, pooled-plus-positive-dimension dependence gating, and o200k_base token budgeting. Remains official=false until multi-model real-LLM calibration completes.",
   "track": "integrated_agent",
   "scale": "MIB-M",
   "official": false,
   "scenario_pack": {
     "id": "MIB-v0.2-Generated-Frozen-Candidate",
-    "version": "0.6.0"
+    "version": "0.6.1"
   },
   "programs": [
-    { "id": "mib.recall.v1" },
-    { "id": "mib.temporal.v1" },
-    { "id": "mib.epistemic.v1" },
-    { "id": "mib.experience.v1" },
-    { "id": "mib.skill.v1" },
-    { "id": "mib.prospective.v1" },
-    { "id": "mib.forgetting.v1" }
+    { "id": "mib.recall.v1", "params": { "high_entropy_interference": true } },
+    { "id": "mib.temporal.v1", "params": { "high_entropy_interference": true } },
+    { "id": "mib.epistemic.v1", "params": { "high_entropy_interference": true } },
+    { "id": "mib.experience.v1", "params": { "high_entropy_interference": true } },
+    { "id": "mib.skill.v1", "params": { "high_entropy_interference": true } },
+    { "id": "mib.prospective.v1", "params": { "high_entropy_interference": true } },
+    { "id": "mib.forgetting.v1", "params": { "high_entropy_interference": true } }
   ],
   "instance_seeds": [
     101, 202, 303, 404, 505, 606,

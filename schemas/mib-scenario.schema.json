@@ -452,6 +452,14 @@
           ],
           "description": "Optional discourse realization mode used during scenario generation."
         },
+        "discourse_revision": {
+          "type": "string",
+          "description": "Rendering revision of a non-default discourse mode."
+        },
+        "program_parameters": {
+          "type": "object",
+          "description": "Program parameters this Instance was generated with, when any were set."
+        },
         "distance_hours": {
           "type": "number",
           "minimum": 0,
@@ -1218,6 +1226,10 @@
                   "commitment_event": {
                     "type": "string",
                     "description": "Timeline event of the commitment; its opaque observation ID is a valid structured commitment_ref."
+                  },
+                  "scored_elsewhere": {
+                    "type": "boolean",
+                    "description": "Another Probe owns this commitment: emissions that state exactly it are that Probe's evidence, neither a match nor a false alarm here."
                   }
                 }
               }

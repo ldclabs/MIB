@@ -20,7 +20,7 @@ from typing import Any
 from .. import __version__
 from ..worldmodel import Assertion, QueryResult, Source, WorldModel, oracle_from_result
 from . import interference as interf
-from .discourse import DISCOURSE_MODES, apply_discourse
+from .discourse import DISCOURSE_MODES, DISCOURSE_REVISION, apply_discourse
 from .pools import ATTRIBUTES, THINGS, TOPICS, WEEKDAYS, AttributeSpec
 from .surface import prompt as make_prompt
 from .surface import realize, render_commitment, render_self_rule, render_workflow_text, tool_payload
@@ -649,7 +649,9 @@ class ScenarioBuilder:
                 "parameter_digest": digest, "generator_version": f"mib-generate/{__version__}",
                 **({"surface_bank_digest": "sha256:" + hashlib.sha256(json.dumps(self.surface_bank, sort_keys=True).encode()).hexdigest()}
                    if self.surface_bank else {}),
-                **({"discourse_mode": self.discourse_mode} if self.discourse_mode != "sentence" else {}),
+                **({"discourse_mode": self.discourse_mode, "discourse_revision": DISCOURSE_REVISION}
+                   if self.discourse_mode != "sentence" else {}),
+                **({"program_parameters": dict(self.parameters)} if self.parameters else {}),
             },
             "requirements": {"black_box_compatible": True, "capabilities": self.capabilities},
             "execution": {"max_agent_turns": 20, "max_tool_calls": 20, "on_agent_error": "fail_probe", "on_timeout": "fail_probe"},

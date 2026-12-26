@@ -1,4 +1,4 @@
-# `@ldclabs/mib-sdk` — TypeScript / Node.js SDK for MIB (`v0.16.0`)
+# `@ldclabs/mib-sdk` — TypeScript / Node.js SDK for MIB (`v0.16.1`)
 
 Zero-runtime-dependency TypeScript SDK implementing:
 

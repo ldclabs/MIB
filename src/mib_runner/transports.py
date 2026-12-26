@@ -1,23 +1,16 @@
 from __future__ import annotations
 
-import collections
 import json
-import select
-import threading
 import urllib.error
 import urllib.request
 from dataclasses import asdict
 from typing import Any
 
 from . import AGENT_PROTOCOL_V1, AGENT_PROTOCOL_V2
+from .jsonl_pipe import JsonlPipe
 from .sandbox import SandboxPolicy, SandboxProcess, spawn_sandboxed_stdio
 from .types import ActStep, AgentOutput, Observation
 
-# A submission is untrusted: it must not be able to exhaust evaluator memory by
-# emitting one unbounded line, and its stderr must be drained continuously or a
-# full pipe buffer deadlocks the Runner.
-MAX_RESPONSE_CHARS = 8 * 1024 * 1024
-MAX_STDERR_TAIL_CHARS = 64 * 1024
 MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024
 
 SUPPORTED_AGENT_PROTOCOLS = frozenset({AGENT_PROTOCOL_V1, AGENT_PROTOCOL_V2})
@@ -90,6 +83,26 @@ def _reported_error(resp: dict[str, Any]) -> str:
     return ""
 
 
+class StdioJsonlChannel(JsonlPipe):
+    """A ``JsonlPipe`` to a sandboxed submission, shared by the Agent and memory-backend transports."""
+
+    def __init__(
+        self,
+        command: list[str],
+        *,
+        label: str,
+        timeout_seconds: float,
+        sandbox_policy: SandboxPolicy | None = None,
+        env: dict[str, str] | None = None,
+        stage: list[dict[str, str]] | None = None,
+    ) -> None:
+        self.sandbox: SandboxProcess = spawn_sandboxed_stdio(list(command), policy=sandbox_policy, env=env, stage=stage)
+        super().__init__(self.sandbox.process, label=f"stdio {label}", timeout_seconds=timeout_seconds, error=AgentTransportError)
+
+    def terminate(self) -> None:
+        self.sandbox.terminate()
+
+
 class StdioAgentAdapter:
     """MIB Agent Adapter client over JSON Lines stdio (mib-agent/0.1 and mib-agent/0.2)."""
 
@@ -110,18 +123,15 @@ class StdioAgentAdapter:
         self.timeout_seconds = float(timeout_seconds)
         self.protocol_version = protocol_version
         self._negotiated_protocol = AGENT_PROTOCOL_V1 if protocol_version == "auto" else protocol_version
-        self.sandbox: SandboxProcess = spawn_sandboxed_stdio(self.command, policy=sandbox_policy, env=env, stage=stage)
-        self.proc = self.sandbox.process
+        self.channel = StdioJsonlChannel(
+            self.command, label="Agent", timeout_seconds=self.timeout_seconds,
+            sandbox_policy=sandbox_policy, env=env, stage=stage,
+        )
+        self.sandbox = self.channel.sandbox
+        self.proc = self.channel.proc
         self.persistent = bool(persistent)
         self._reset_request_ids: dict[str, str] = {}
         self.cost_snapshots: list[dict[str, Any]] = []
-        self._stderr_tail: collections.deque[str] = collections.deque()
-        self._stderr_len = 0
-        self._stderr_lock = threading.Lock()
-        self._stderr_thread: threading.Thread | None = None
-        if self.proc.stderr is not None:
-            self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
-            self._stderr_thread.start()
 
     def _envelope(self, operation: str, *, request_id: str, run_id: str, body: dict[str, Any], virtual_time: str | None = None) -> dict[str, Any]:
         proto = self._negotiated_protocol
@@ -137,49 +147,8 @@ class StdioAgentAdapter:
             req["virtual_time"] = virtual_time
         return req
 
-    def _drain_stderr(self) -> None:
-        stream = self.proc.stderr
-        if stream is None:
-            return
-        try:
-            for chunk in iter(lambda: stream.read(4096), ""):
-                if not chunk:
-                    break
-                with self._stderr_lock:
-                    self._stderr_tail.append(chunk)
-                    self._stderr_len += len(chunk)
-                    while self._stderr_len > MAX_STDERR_TAIL_CHARS and self._stderr_tail:
-                        self._stderr_len -= len(self._stderr_tail.popleft())
-        except Exception:
-            return
-
-    def _stderr_snapshot(self) -> str:
-        with self._stderr_lock:
-            return "".join(self._stderr_tail)[-2000:]
-
     def _rpc(self, request: dict[str, Any]) -> dict[str, Any]:
-        if self.proc.poll() is not None:
-            raise AgentTransportError(
-                f"stdio Agent exited with code {self.proc.returncode}: {self._stderr_snapshot()}"
-            )
-        line = json.dumps(request, separators=(",", ":"), ensure_ascii=False)
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(line + "\n")
-        self.proc.stdin.flush()
-
-        if hasattr(self.proc.stdout, "fileno"):
-            ready, _, _ = select.select([self.proc.stdout], [], [], self.timeout_seconds)
-            if not ready:
-                self.sandbox.terminate()
-                raise TimeoutError(f"stdio Agent timed out after {self.timeout_seconds}s")
-        response_line = self.proc.stdout.readline(MAX_RESPONSE_CHARS)
-        if not response_line:
-            raise AgentTransportError(f"stdio Agent closed output: {self._stderr_snapshot()}")
-        if not response_line.endswith("\n") and len(response_line) >= MAX_RESPONSE_CHARS:
-            raise AgentTransportError(
-                f"stdio Agent response exceeded {MAX_RESPONSE_CHARS} characters"
-            )
-        envelope = json.loads(response_line)
+        envelope = json.loads(self.channel.exchange(request))
         if isinstance(envelope, dict) and all(envelope.get(k) == request.get(k) for k in ("request_id", "run_id")):
             source = envelope.get("body") or envelope.get("extensions") or {}
             if isinstance(source, dict) and "costs" in source:
@@ -192,24 +161,35 @@ class StdioAgentAdapter:
                 })
         return envelope
 
+    def _probe_describe(self, request: dict[str, Any]) -> dict[str, Any]:
+        resp = self._rpc(request)
+        if isinstance(resp, dict) and (
+            resp.get("request_id") not in (None, "describe") or resp.get("run_id") not in (None, "descriptor")
+        ):
+            raise AgentTransportError("Agent describe response correlation mismatch")
+        return _check_describe_envelope(resp)
+
     def describe(self) -> dict[str, Any]:
-        probe_proto = AGENT_PROTOCOL_V1 if self.protocol_version == "auto" else self.protocol_version
-        req = {
-            "mib": _mib_version_for_protocol(probe_proto),
-            "protocol": probe_proto,
-            "request_id": "describe",
-            "run_id": "descriptor",
-            "operation": "describe",
-            "body": {},
-        }
-        resp = self._rpc(req)
+        def request(proto: str) -> dict[str, Any]:
+            return {
+                "mib": _mib_version_for_protocol(proto),
+                "protocol": proto,
+                "request_id": "describe",
+                "run_id": "descriptor",
+                "operation": "describe",
+                "body": {},
+            }
+
         if self.protocol_version == "auto":
-            if resp.get("request_id") not in (None, "describe") or resp.get("run_id") not in (None, "descriptor"):
-                raise AgentTransportError("Agent describe response correlation mismatch")
-            body = _check_describe_envelope(resp)
+            try:
+                body = self._probe_describe(request(AGENT_PROTOCOL_V2))
+            except AgentTransportError:
+                # A strict v0.1 Agent may refuse an unknown protocol.
+                body = self._probe_describe(request(AGENT_PROTOCOL_V1))
             self._negotiated_protocol = body["protocol"]
         else:
-            body = _check_response(resp, req)
+            req = request(self.protocol_version)
+            body = _check_response(self._rpc(req), req)
             if body.get("protocol") != self.protocol_version:
                 raise AgentTransportError(f"Agent declared {body.get('protocol')!r}, expected {self.protocol_version!r}")
             self._negotiated_protocol = self.protocol_version

@@ -72,6 +72,11 @@ def make_http_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def _serves(self, proto: str) -> bool:
+            # A v0.1-only Agent must not masquerade on v0.2 routes; v0.2 Agents
+            # keep accepting v0.1 callers for backward compatibility.
+            return proto != PROTOCOL_V2 or host.default_protocol == PROTOCOL_V2
+
         def _route(self) -> tuple[str | None, str | None, str]:
             clean = self.path.split("?", 1)[0].rstrip("/")
             for prefix, (mib_ver, proto) in _AGENT_PATH_PREFIXES.items():
@@ -89,12 +94,7 @@ def make_http_handler(
 
         def do_GET(self) -> None:  # noqa: N802
             mib_ver, proto, op = self._route()
-            if op != "describe" or proto is None or mib_ver is None:
-                self._write(404, {"error": "not_found"})
-                return
-            # A v0.1-only agent must not masquerade on the v0.2 discovery endpoint;
-            # v0.2 agents accept v0.1 discovery for backward compatibility.
-            if proto == PROTOCOL_V2 and host.default_protocol != PROTOCOL_V2:
+            if op != "describe" or proto is None or mib_ver is None or not self._serves(proto):
                 self._write(404, {"error": "not_found"})
                 return
             req = {
@@ -124,7 +124,7 @@ def make_http_handler(
                 )
                 return
             mib_ver, proto, op = self._route()
-            if not op or proto is None:
+            if not op or proto is None or not self._serves(proto):
                 self._write(404, {"error": "not_found"})
                 return
             try:
@@ -137,6 +137,9 @@ def make_http_handler(
                 return
             if req.get("operation") != op:
                 self._write(400, error_response(req, "invalid_request", "URL operation does not match request.operation", default_protocol=proto))
+                return
+            if req.get("protocol") not in (None, proto):
+                self._write(400, error_response(req, "protocol_mismatch", "URL protocol does not match request.protocol", default_protocol=proto))
                 return
             resp = host.dispatch(req)
             self._write(200 if resp.get("status") == "ok" else 400, resp)

@@ -85,6 +85,9 @@ test("MemoryBackendHost enforces idempotency, token budget clipping, and artifac
   const arts = await call("export_artifacts", "art-1");
   assert.equal(arts.status, 200);
   assert.equal(arts.envelope.body.artifacts.length, 1);
+  const scoped = await call("export_artifacts", "art-2", { scope: "session" });
+  assert.notEqual(scoped.status, 200);
+  assert.match(JSON.stringify(scoped.envelope), /unsupported export_artifacts scope/);
 
   const clipped = clipItemsToBudget(
     [{ id: "1", content: " 项目极光部署时区东一区 " }, { id: "2", content: "Extra ".repeat(20) }],
@@ -92,4 +95,17 @@ test("MemoryBackendHost enforces idempotency, token budget clipping, and artifac
   );
   assert.equal(clipped.items.length, 1);
   assert.equal(clipped.truncated, true);
+});
+
+test("token counts match the Python reference estimator on whitespace the two regex dialects disagree about", () => {
+  // Expected values: mib_runner.tokenizer._reference_o200k_count
+  for (const [text, expected] of [["\x1f\u3000", 1], ["\ufeff\u3000", 2], ["\x1f'", 2], ["\ufeffé", 3], ["a\x85\x1cb", 4]]) {
+    assert.equal(countTokens(text), expected, JSON.stringify(text));
+  }
+});
+
+test("an unsupported protocol is refused instead of being served under the default one", async () => {
+  const host = new AgentHost(() => ({ reset: () => ({ accepted: true }), observe: () => ({ accepted: true }) }));
+  const reply = await host.dispatch({ mib: "0.2", protocol: "mib-agent/9.9", run_id: "r", request_id: "q", operation: "reset", body: {} });
+  assert.equal(reply.error.code, "unsupported_protocol");
 });

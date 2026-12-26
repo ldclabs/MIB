@@ -243,6 +243,7 @@ export class MemoryBackendHost {
         await inst.onRestore({ state: String(body.state ?? ""), virtualTime: vtime });
       } else if (op === "export_artifacts") {
         if (!inst.onExportArtifacts) throw new Error("export_artifacts not implemented");
+        if ((body.scope ?? "all") !== "all") throw new Error(`unsupported export_artifacts scope: ${JSON.stringify(body.scope)}`);
         out.artifacts = await inst.onExportArtifacts({ virtualTime: vtime });
       } else if (op === "inject_artifacts") {
         if (!inst.onInjectArtifacts) throw new Error("inject_artifacts not implemented");

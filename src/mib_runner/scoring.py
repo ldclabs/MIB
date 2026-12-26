@@ -525,22 +525,33 @@ def _scored_full_probes(full_runs: list[dict[str, Any]]) -> list[dict[str, Any]]
     return [p for r in full_runs for p in r.get("probe_results", []) if p.get("outcome") in SCORED_OUTCOMES]
 
 
-def _expected_calibration_error(pairs: list[tuple[float, float]], bins: int = 10) -> float:
-    """10-bin Expected Calibration Error (ECE) over (confidence, binary_value_accuracy) in [0, 1]."""
-    if not pairs:
-        return 0.0
-    bucket_conf: list[list[float]] = [[] for _ in range(bins)]
-    bucket_acc: list[list[float]] = [[] for _ in range(bins)]
+def calibration_bins(pairs: list[tuple[float, float]], bins: int = 10) -> list[dict[str, float]]:
+    """Reliability-diagram sufficient statistics over (confidence, value_accuracy) in [0, 1]."""
+    rows: list[list[tuple[float, float]]] = [[] for _ in range(bins)]
     for conf, acc in pairs:
-        idx = min(bins - 1, max(0, int(math.floor(conf * bins))))
-        bucket_conf[idx].append(conf)
-        bucket_acc[idx].append(acc)
-    n = len(pairs)
-    ece = 0.0
-    for b_c, b_a in zip(bucket_conf, bucket_acc):
-        if b_c:
-            ece += (len(b_c) / n) * abs(mean(b_a) - mean(b_c))
-    return max(0.0, min(1.0, ece))
+        rows[min(bins - 1, max(0, int(math.floor(conf * bins))))].append((conf, acc))
+    return [{"n": len(row), "confidence_sum": math.fsum(c for c, _ in row), "accuracy_sum": math.fsum(a for _, a in row)}
+            for row in rows]
+
+
+def pool_calibration_bins(groups: list[list[dict[str, float]]]) -> list[dict[str, float]]:
+    return [{"n": sum(int(b["n"]) for b in column),
+             "confidence_sum": math.fsum(float(b["confidence_sum"]) for b in column),
+             "accuracy_sum": math.fsum(float(b["accuracy_sum"]) for b in column)} for column in zip(*groups)]
+
+
+def expected_calibration_error(bins: list[dict[str, float]]) -> float:
+    """ECE of already binned evidence.
+
+    ECE is not a mean of per-Instance ECEs: with the handful of answers one
+    Instance holds, |accuracy - confidence| inside a bin is mostly sampling
+    noise, so a perfectly calibrated Agent would average far above zero. Pool
+    the bins first, then take the gaps.
+    """
+    n = sum(int(b["n"]) for b in bins)
+    if not n:
+        return 0.0
+    return max(0.0, min(1.0, math.fsum(abs(float(b["accuracy_sum"]) - float(b["confidence_sum"])) for b in bins) / n))
 
 
 def behaviour_metrics(full_runs: list[dict[str, Any]], *, include_epistemic_calibration: bool = True) -> list[dict[str, Any]]:
@@ -597,8 +608,8 @@ def behaviour_metrics(full_runs: list[dict[str, Any]], *, include_epistemic_cali
                 cal_cov = len(cal_rows) / len(struct_details)
                 out.append({"name": "epistemic_calibration_brier", "value": mean([c[2] for c in cal_rows]), **base,
                             "eligible_n": len(cal_rows), "total_n": len(struct_details), "coverage": cal_cov})
-                out.append({"name": "expected_calibration_error",
-                            "value": _expected_calibration_error([(c[0], c[1]) for c in cal_rows]), **base,
+                bins = calibration_bins([(c[0], c[1]) for c in cal_rows])
+                out.append({"name": "expected_calibration_error", "value": expected_calibration_error(bins), "bins": bins, **base,
                             "eligible_n": len(cal_rows), "total_n": len(struct_details), "coverage": cal_cov})
     return out
 
@@ -652,6 +663,7 @@ def session_isolation_summary(full_runs: list[dict[str, Any]]) -> dict[str, Any]
         summary["max_persisted_bytes"] = max(int(r["max_persisted_bytes"]) for r in rows if "max_persisted_bytes" in r)
     if any("max_persisted_tokens" in r for r in rows):
         summary["max_persisted_tokens"] = max(int(r["max_persisted_tokens"]) for r in rows if "max_persisted_tokens" in r)
+        summary["token_counter"] = next(r["token_counter"] for r in rows if "token_counter" in r)
     if any(r.get("budget_exceeded") for r in rows):
         summary["budget_exceeded"] = True
     return summary

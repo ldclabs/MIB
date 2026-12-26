@@ -1,12 +1,12 @@
 # MIB Specification
 
-## Memory Intelligence Benchmark — format v0.2, measurement revision 0.6.0
+## Memory Intelligence Benchmark — format v0.2, measurement revision 0.6.1
 
-**Implementation:** 0.16.0. **Status:** normative executable development specification.
+**Implementation:** 0.16.1. **Status:** normative executable development specification.
 
-This revision consolidates the v0.5 design-review foundations ([v0.5 ledger](harness/MIB-v0.5-Review-Resolution.md), [v0.4 ledger](harness/MIB-v0.4-Review-Resolution.md)) with the measurement **0.6.0** protocol, Track A multi-arm, and cognitive-mechanism overhaul (§15). Scores from earlier revisions are not interchangeable with these scores. The scenario format remains `mib: "0.2"`; new pack reports use `report_version: "0.7.0"` (binding `measurement_kernel_digest` alongside `runner_source_digest`), while historical `0.1.0`–`0.6.0` pack reports, `0.1.0`–`0.2.1` backend reports, and `0.1.0`–`0.2.0` same-model calibration reports remain verifiable under their declared versions. Static v0.1 scenarios remain executable.
+This revision consolidates the v0.5 design-review foundations ([v0.5 ledger](harness/MIB-v0.5-Review-Resolution.md), [v0.4 ledger](harness/MIB-v0.4-Review-Resolution.md)) with the measurement **0.6.0** protocol, Track A multi-arm, and cognitive-mechanism overhaul (§15) and its **0.6.1** corrections (§16). Scores from earlier revisions are not interchangeable with these scores. The scenario format remains `mib: "0.2"`; new pack reports use `report_version: "0.7.1"` (binding `measurement_kernel_digest` alongside `runner_source_digest`), while historical `0.1.0`–`0.6.0` pack reports, `0.1.0`–`0.2.1` backend reports, and `0.1.0`–`0.2.0` same-model calibration reports remain verifiable under their declared versions. Static v0.1 scenarios remain executable.
 
-The implementation, schemas, and this specification define the executable contract. Proposals and archived documents are rationale, not competing specifications. Chinese mirrors (`docs/cn/`, `README_cn.md`) are synchronized with this revision.
+The implementation, schemas, and this specification define the executable contract. Proposals and archived documents are rationale, not competing specifications. Chinese mirrors (`docs/cn/`, `README_cn.md`) may lag this text; the sync header of each mirror identifies the English version it translates.
 
 # 0. Scope and interpretation
 
@@ -69,7 +69,7 @@ Shipped development Profiles:
 | `Calibration-Dev` | 14 | 0 / 20 / 100 | Evaluator-owned fixed-model experiment |
 | `Horizon-Dev` | 7 | 100 / 2,000 / 10,000 | Long visible history for integrated Agents; headline only |
 | `Frozen-Candidate` | 7 | 0 / 100 / 1000 | 12-seed MIB-M candidate (canonical rung 2), stratified paired permutation gate |
-| `0.3-NextGen-Dev` | 7 | 0 / 20 / 100 | Measurement 0.6.0 symptom-feedback causal pipelines, deadline/conjunctive prospective memory, layered epistemic mode |
+| `0.3-NextGen-Dev` | 7 | 0 / 20 / 100 | Symptom-feedback causal pipelines, deadline/conjunctive prospective memory, layered epistemic mode |
 | `0.3-Session-Budgeted-Dev` | 7 | 0 / 20 / 100 (20 / 60 / 150 retention) | Enforced `persisted_state` with `max_persisted_bytes` / `max_persisted_tokens` caps |
 
 All are development Profiles with `official: false`. A larger number of seeds or a more elaborate interval does not establish broader construct validity.
@@ -199,7 +199,7 @@ Each Instance and repetition runs the full condition and its scheduled intervent
 
 Conditions use fresh Agent instances/reset contexts with paired seeds and future inputs. Hosted stdio conditions use separate sandboxed processes. Remote/HTTP state isolation remains a declared contract and development transport limitation.
 
-A session boundary is acknowledged by default: the Agent confirms it and keeps its own process state. Under `session_isolation: "persisted_state"` the Runner closes the Agent instance at every boundary, builds a fresh one, resets it with the same seed and restores only the string the Agent returned as `persisted_state` (through the `restore` operation, which it must accept). Nothing else crosses the boundary; the Runner records the number of boundaries and the persisted UTF-8 bytes per run, and the Capability Card reports the largest persisted record. An Agent that hands nothing back starts every session empty. For a remote HTTP Agent the Runner sends the same reset/restore sequence, but the process state behind the endpoint is still the participant's declaration.
+A session boundary is acknowledged by default: the Agent confirms it and keeps its own process state. Under `session_isolation: "persisted_state"` the Runner closes the Agent instance at every boundary, builds a fresh one, resets it with the same seed and restores only the string the Agent returned as `persisted_state` (through the `restore` operation, which it must accept). Nothing else crosses the boundary; the Runner records the number of boundaries, the persisted UTF-8 bytes per run, and the size and fate (`states[].restored`) of each boundary state, and the Capability Card reports the largest persisted record. An Agent that hands nothing back starts every session empty. For a remote HTTP Agent the Runner sends the same reset/restore sequence, but the process state behind the endpoint is still the participant's declaration.
 
 ## 5.3 Lived experience and lifecycle
 
@@ -333,7 +333,7 @@ New reports embed the score-relevant evaluation policy and required Program evid
 
 Bootstrap estimation and replay use the effective ablation tolerances carried by Run Artifacts. A reduced Template descriptor lacking private ablation definitions does not imply zero tolerance. Legacy artifacts without a carried tolerance may use the Scenario declaration during estimation.
 
-Displayed intervals must match the statistics block. Tampering with a dependence gate, official flag, aggregate causal value, retention curve, or interval is rejected. Pack report 0.6.0 requires the executable source digest. Full verification also checks run coverage, effective repetition counts, condition scores, session summaries and probe attempt counts. Public reports retain opaque Instance aliases bound to the materialized inputs and omit per-run cost receipts.
+Displayed intervals must match the statistics block. Tampering with a dependence gate, official flag, aggregate causal value, retention curve, or interval is rejected. Pack report 0.6.0 requires the executable source digest; 0.7.0 and later require the measurement kernel digest. Full verification also checks run coverage, effective repetition counts, condition scores, session summaries and probe attempt counts. Public reports retain opaque Instance aliases bound to the materialized inputs and omit per-run cost receipts.
 
 Arithmetic consistency, source identity, service attestation, trusted Profile admission, and scientific validity are distinct claims.
 
@@ -424,9 +424,20 @@ Implementation **0.16.0** advances the benchmark to measurement revision **0.6.0
    - Bounds `SameModelAgent` multi-hop memory tools (`memory_tools_max_hops`) under a **single-decision `1.0x` cumulative unique memory budget** (`decision_cumulative_chars` / `decision_cumulative_tokens`), reserving ~35% headroom on Hop 0 and closing any `(max_hops + 1) * B` leakage channel.
    - Upgrades `backend_benchmark` (`0.3.0`) into a Multi-Arm Track A engine supporting `execution.baseline_arms` (`B0` plus optional `B1..B3` under identical token/char budgets and Latin rotation), `memory_pressure` preflight, `retry_rate_balanced` fairness checks, and `paired_comparisons`.
 3. **Next-generation cognitive mechanisms & storage budgets**:
-   - Fixes cross-interference pronominal coreference in `generate/discourse.py` (using topic-anchored long-distance anaphora whenever interleaved interference separates turns by `> 3` visible events) and adds high-entropy anti-deduplication neutral distractors for `count > 100` or `high_entropy_interference`.
+   - Fixes cross-interference pronominal coreference in `generate/discourse.py` (using topic-anchored long-distance anaphora whenever interleaved interference separates turns by `> 3` visible events) and adds high-entropy anti-deduplication neutral distractors under `high_entropy_interference` (0.6.0 also enabled them for `count > 100`; see §16).
    - Adds `mib.causal_pipeline.v2` (`mib.causal_workflow.v2`, `mib.causal_transfer.v2`), a multi-tool causal state machine whose failure payloads report operational symptoms only (never leaking target settings), requiring active symptom exploration in past trials and first-attempt-clean execution on scored Probes (`NoMemoryAgent`, `GrammarOnlyAgent`, and `RecoverOnlyAgent` all remain strictly at `0.0`).
    - Adds `mib.prospective_temporal.v2` testing virtual-clock ISO deadline triggers (identical heartbeat surface text before vs at deadline) and two-event state conjunctions.
    - Enforces `measurement_regime.max_persisted_bytes` and `max_persisted_tokens` across `persisted_state` session boundaries (`mib.budgeted_retention.v2`, `MIB-Core-0.3-Session-Budgeted-Dev.json`), dropping oversize state dumps as cognitive `storage_budget_exceeded` failures rather than infrastructure errors.
 4. **Layered epistemic calibration & scale-invariant retention**:
    - Preserves fixed rubric denominators while supporting `rubric_mode: "layered"` (`eval-structured-value`), emitting decoupled `value_accuracy`, `epistemic_status_accuracy`, `epistemic_calibration_brier`, and 10-bin `expected_calibration_error` (ECE) diagnostics, emission lifecycle precision/recall/F1 details, and scale-invariant `log_retention_auc` (trapezoidal normalized AUC over $\log_{10}(1 + \text{distance})$) plus `relative_retention_ratio` in `retention`.
+
+# 16. Implementation 0.16.1 & Measurement Revision 0.6.1
+
+Revision 0.6.1 corrects 0.6.0. Pack reports are **0.7.1** and memory-backend reports **0.3.1**. Evidence from 0.6.0 stays under its own version and must not be compared with 0.6.1. Findings and evidence are in the [review ledger](harness/MIB-v0.5-Review-Resolution.md#implementation-0161-review-of-commit-859dae7).
+
+1. **Emission Probes.** Every weighted emission Probe of a generated Program uses the lifecycle evaluator. An expected item marked `scored_elsewhere` belongs to another Probe: emissions that state exactly that commitment neither satisfy nor penalize this Probe. Any other unmatched emission is a false alarm. `mib.prospective_temporal.v2` therefore scores its deadline and its conjunction independently.
+2. **Interference.** `high_entropy_interference` is only a Program parameter; no event count enables it. Its sentences carry ordinary detail, never a tag, index or channel that separates neutral interference from evidence. It applies to every rung, so distance is not confounded with format. Instances record `program_parameters` and `discourse_revision`, and pack execution rejects Instances whose parameters differ from the Profile.
+3. **Session contract.** One function derives `session_isolation`, the storage caps and their tokenizer from the Profile, and every execution route uses it. Declaring a cap without `persisted_state` is an error. Reports carry one `states` entry per boundary (`bytes`, `tokens`, `restored`); verification checks the caps against the Profile and rejects an oversize state that was kept or a conformant one that was dropped.
+4. **Calibration error.** `expected_calibration_error` of a pack is computed from the pooled reliability bins of its canonical Instances. The value has no interval, because the error of a small resample is biased upward. The bins are reported so the value can be recomputed.
+5. **Arm order.** `stratified_latin_rotation_v2` rotates arms within each (Program, rung) cell. The earlier unit-index rotation aliased arm position with the rung whenever the number of arms divided the ladder length.
+6. **Kernel digest.** `measurement_kernel_digest` covers every module that the kernel imports, except those listed with a reason in `MEASUREMENT_KERNEL_EXCLUSIONS`. A test enforces the closure.
