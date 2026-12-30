@@ -1,15 +1,15 @@
-<!-- mib-doc-sync: source=docs/MIB-Specification.md sha256=3d5e8287a1bedabe838f331568abfae0fd88e64d3a909688ae2ea7f3042eea4b -->
+<!-- mib-doc-sync: source=docs/MIB-Specification.md sha256=878945103496835809cd56cd00272806315f6746abe02df694a5c4a4106206e1 -->
 # MIB 规范
 
-## 记忆智能基准（Memory Intelligence Benchmark）—— 格式 v0.2，度量修订版本 0.6.0
+## 记忆智能基准（Memory Intelligence Benchmark）—— 格式 v0.2，度量修订版本 0.6.1
 
 [ [English](../MIB-Specification.md) | 简体中文 ]
 
-**实现版本：** 0.16.0。**状态：** 规范性可执行开发规范。
+**实现版本：** 0.16.1。**状态：** 规范性可执行开发规范。
 
-本修订版本在 v0.5 设计审查基石（[v0.5 台账](harness/MIB-v0.5-Review-Resolution.md)、[v0.4 台账](harness/MIB-v0.4-Review-Resolution.md)）之上完成了度量修订版 **0.6.0** 的协议统一、多臂 Track A 引擎与下一代认知机制升级（见 §15）。早期修订版本的分数与本版本分数不可互换。场景格式保持为 `mib: "0.2"`；新生成的题库报告采用 `report_version: "0.7.0"`（同时绑定 `measurement_kernel_digest` 内核摘要与 `runner_source_digest` 包级溯源摘要），同时对历史 `0.1.0`–`0.6.0` 题库报告、`0.1.0`–`0.2.1` 后端报告及 `0.1.0`–`0.2.0` 同模型校准报告保持 100% 向后核验兼容。静态 v0.1 场景依然保持可执行。
+本修订版本在 v0.5 设计审查基石（[v0.5 台账](harness/MIB-v0.5-Review-Resolution.md)、[v0.4 台账](harness/MIB-v0.4-Review-Resolution.md)）之上整合了度量修订版 **0.6.0** 的协议统一、多臂 Track A 引擎与下一代认知机制升级（§15）及其 **0.6.1** 审查修正（§16）。早期修订版本的分数与本版本分数不可互换。场景格式保持为 `mib: "0.2"`；新生成的题库报告采用 `report_version: "0.7.1"`（同时绑定 `measurement_kernel_digest` 内核摘要与 `runner_source_digest` 包级溯源摘要），同时对历史 `0.1.0`–`0.6.0` 题库报告、`0.1.0`–`0.2.1` 后端报告及 `0.1.0`–`0.2.0` 同模型校准报告保持向后核验兼容。静态 v0.1 场景依然保持可执行。
 
-代码实现、Schemas 以及本规范共同定义了可执行契约。提案与归档文档仅作为设计推导背景，不作为与之竞争的规范。
+代码实现、Schemas 以及本规范共同定义了可执行契约。提案与归档文档仅作为设计推导背景，不作为与之竞争的规范。中文镜像文档（`docs/cn/`、`README_cn.md`）可能滞后于英文原文；每份镜像首行的同步标头标明了其所翻译对应的英文版本摘要。
 
 # 0. 评测范围与解读
 
@@ -72,7 +72,7 @@ Profile 用于锁定其标识/版本、评测轨、规模尺度、官方有效�
 | `Calibration-Dev` | 14 | 0 / 20 / 100 | 评测方拥有的固定模型实验 |
 | `Horizon-Dev` | 7 | 100 / 2,000 / 10,000 | 集成 Agent 的长可见历史；仅运行头条指标 |
 | `Frozen-Candidate` | 7 | 0 / 100 / 1000 | 12 种子 MIB-M 冻结候选（规范档位 2），分层配对置换门控 |
-| `0.3-NextGen-Dev` | 7 | 0 / 20 / 100 | 度量 0.6.0 症状反馈因果状态机、虚拟时钟/合取前瞻记忆、分层认识论模式 |
+| `0.3-NextGen-Dev` | 7 | 0 / 20 / 100 | 症状反馈因果状态机、虚拟时钟/合取前瞻记忆、分层认识论模式 |
 | `0.3-Session-Budgeted-Dev` | 7 | 0 / 20 / 100（留存 20 / 60 / 150） | 强制 `persisted_state` 会话隔离与持久化字节/Token 存储预算上限 |
 
 以上均为 `official: false` 的开发 Profile。更多数量的种子或更复杂的置信区间计算并不能确立更广泛的构念有效性（construct validity）。
@@ -202,7 +202,7 @@ Runner 拥有并管控世界状态。静态的 deployment/workspace/contextual-s
 
 各条件使用全新的 Agent 实例/重置上下文，配备成对配对的种子与未来输入。托管的 stdio 条件使用独立的沙箱进程。远程/HTTP 状态隔离仍属于声明式契约与开发传输限制。
 
-会话边界默认采用确认模式（acknowledged）：Agent 确认边界并保留其自身的进程状态。在 `session_isolation: "persisted_state"` 模式下，Runner 会在每个边界处关闭当前 Agent 实例，构建一个全新实例，使用相同种子重置，并仅通过 `restore` 操作（Agent 必须接受）恢复 Agent 作为 `persisted_state` 返回的字符串。除此之外没有任何信息跨越边界；Runner 记录每次运行的边界次数与持久化的 UTF-8 字节数，并在能力卡片上报告最大的持久化记录大小。不交回任何状态的 Agent 将在每个新会话中从空状态起步。对于远程 HTTP Agent，Runner 发送相同的 reset/restore 序列，但端点背后的进程状态仍取决于参赛者的声明契约。
+会话边界默认采用确认模式（acknowledged）：Agent 确认边界并保留其自身的进程状态。在 `session_isolation: "persisted_state"` 模式下，Runner 会在每个边界处关闭当前 Agent 实例，构建一个全新实例，使用相同种子重置，并仅通过 `restore` 操作（Agent 必须接受）恢复 Agent 作为 `persisted_state` 返回的字符串。除此之外没有任何信息跨越边界；Runner 记录每次运行的边界次数、持久化的 UTF-8 字节数以及每个边界状态的大小与恢复去向（`states[].restored`），并在能力卡片上报告最大的持久化记录大小。不交回任何状态的 Agent 将在每个新会话中从空状态起步。对于远程 HTTP Agent，Runner 发送相同的 reset/restore 序列，但端点背后的进程状态仍取决于参赛者的声明契约。
 
 ## 5.3 亲历经验与生命周期
 
@@ -336,7 +336,7 @@ Agent 执行训练任务并获得真实的工具反馈。任务结果属于学�
 
 Bootstrap 估算与重放使用运行工件（Run Artifacts）携带的有效消融容差。缺少私有消融定义的精简模板描述符并不意味着容差为零。没有携带容差的遗留工件在估算时可以使用场景声明。
 
-展示的置信区间必须与统计配置块一致。篡改依赖性门控、官方标记、聚合因果值、保持曲线或置信区间的报告将被拒绝。题库报告 0.6.0 必须携带可执行源码摘要。完整核验还会检查运行覆盖、实际重复次数、各条件得分、会话汇总与探针尝试次数。公开报告保留与实际输入绑定的不透明实例别名，移除逐次运行的成本回执。
+展示的置信区间必须与统计配置块一致。篡改依赖性门控、官方标记、聚合因果值、保持曲线或置信区间的报告将被拒绝。题库报告 0.6.0 必须携带可执行源码摘要；0.7.0 及更高版本必须携带度量内核摘要（measurement kernel digest）。完整核验还会检查运行覆盖、实际重复次数、各条件得分、会话汇总与探针尝试次数。公开报告保留与实际输入绑定的不透明实例别名，移除逐次运行的成本回执。
 
 算术一致性、源码标识一致性、服务认证证明、受信 Profile 准入以及科学有效性属于截然不同的论断。
 
@@ -427,9 +427,20 @@ Runner 遥测记录针对 observe、respond、act、maintenance 以及 reset 的
    - 将 `SameModelAgent` 多跳记忆工具严格约束在**单次决策 `1.0x` 累计唯一记忆预算**内（Hop 0 预留约 35% 余量，彻底封堵 `(max_hops + 1) * B` 跨跳拼凑通道）。
    - 升级 `backend_benchmark`（`0.3.0`）支持 `execution.baseline_arms`（在统一预算与拉丁方旋转调度下同时对比 `B0..B3` 与外部 `candidate`）、`memory_pressure` 预检、`retry_rate_balanced` 重试率均衡审计与 `paired_comparisons`。
 3. **下一代认知机制与持久化存储预算硬约束**：
-   - 修复 `generate/discourse.py` 在交织干扰下的悬空代词漏洞（跨 `> 3` 个可见事件时采用主题锚定的长距回指），并为长阶梯（`count > 100` 或 `high_entropy_interference`）引入高熵抗去重中性干扰项。
+   - 修复 `generate/discourse.py` 在交织干扰下的悬空代词漏洞（跨 `> 3` 个可见事件时采用主题锚定的长距回指），并在显式声明 `high_entropy_interference` 时引入高熵抗去重中性干扰项（0.6.0 曾对 `count > 100` 自动启用；见 §16）。
    - 新增零答案泄露的**症状反馈因果状态机** `mib.causal_pipeline.v2`（`mib.causal_workflow.v2`、`mib.causal_transfer.v2`）：失败载荷仅报告运行症状而绝不透露目标配置，要求在过往任务中主动探索症状并在未来探针中首试零失误完成（`NoMemoryAgent`、`GrammarOnlyAgent`、`RecoverOnlyAgent` 均严格保持 `0.0` 底分）。
    - 新增 `mib.prospective_temporal.v2` 评测基于 `virtual_time` 截止期的时间型前瞻记忆（截止期前后心跳文本完全相同）与多事件合取触发前瞻记忆。
    - 在跨会话 `persisted_state` 边界强制执行 `max_persisted_bytes` 与 `max_persisted_tokens` 存储预算上限（`mib.budgeted_retention.v2`、`MIB-Core-0.3-Session-Budgeted-Dev.json`），超限状态按认知层 `storage_budget_exceeded` 丢弃并扣分而非混同为基础设施故障。
 4. **分层认识论校准与对数尺度不变留存率**：
    - 在严守固定分母不变量的前提下支持 `rubric_mode: "layered"`（`eval-structured-value`），独立输出 `value_accuracy`、`epistemic_status_accuracy`、`epistemic_calibration_brier` 与 10 分箱 `expected_calibration_error`（ECE），补充前瞻发射生命周期 Precision/Recall/F1 明细，并在留存曲线中新增对数距离归一化面积 `log_retention_auc` 与 `relative_retention_ratio`。
+
+# 16. 实现 0.16.1 与度量修订版 0.6.1
+
+修订版 0.6.1 修正了 0.6.0 中的多处缺陷。题库报告版本升至 **0.7.1**，记忆后端报告版本升至 **0.3.1**。0.6.0 阶段的实验证据保留其原版本号，不得与 0.6.1 直接混合比较。详细审查发现与证据见[审查台账](harness/MIB-v0.5-Review-Resolution.md#实现-0161针对-commit-859dae7-的审查修复)。
+
+1. **前瞻发射探针（Emission Probes）。** 生成程序中每一个带权重的前瞻发射探针统一采用完整生命周期评估器。标记为 `scored_elsewhere` 的预期项归属于另一探针：精确陈述该承诺的发射既不满足也不惩罚当前探针；任何其他不匹配的发射均计为误报。因此，`mib.prospective_temporal.v2` 对其截止期承诺与合取承诺严格独立计分。
+2. **干扰生成（Interference）。** `high_entropy_interference` 仅作为显式程序参数生效；任何事件数量阈值均不再自动开启该模式。其文本仅包含常规细节，绝不携带可区分中性干扰与真实证据的标签、编号或信道标记，并作用于该程序的所有阶梯档位，避免距离与文本格式发生混杂。生成实例记录 `program_parameters` 与 `discourse_revision`；题库执行阶段拒绝参数与 Profile 声明不一致的实例。
+3. **跨会话契约（Session contract）。** 由单一函数从 Profile 统一推导 `session_isolation`、存储上限及其分词器，并应用于所有执行路径。未启用 `persisted_state` 却声明存储上限将直接报错。报告为每次会话边界记录一条 `states` 明细（`bytes`、`tokens`、`restored`）；核验器将其与 Profile 上限交叉复核，拒绝被违规保留的超限状态或被违规丢弃的合规状态。
+4. **校准误差（Calibration error）。** 题库级 `expected_calibration_error` 由所有规范实例池化后的可靠性分箱直接计算。鉴于小样本重采样的误差存在向上偏置，该指标不附带置信区间；报告完整输出池化分箱以便独立复算。
+5. **多臂轮转顺序（Arm order）。** `stratified_latin_rotation_v2` 在每个 `(Program, rung)` 单元内部独立轮转各记忆臂。早先基于全局单元索引的轮转在臂数整除阶梯长度时会导致记忆臂位置与干扰档位发生混杂耦合。
+6. **度量内核摘要（Kernel digest）。** `measurement_kernel_digest` 覆盖度量内核导入的每一个模块（在 `MEASUREMENT_KERNEL_EXCLUSIONS` 中附带明确理由排除的外围模块除外），并由自动化测试强制守护其导入闭包。

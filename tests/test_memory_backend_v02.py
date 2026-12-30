@@ -323,13 +323,16 @@ def test_brain_optional_binding_helpers():
     assert spec["protocol_version"] == PROTOCOL_V2
     assert spec["base_url"] == "http://127.0.0.1:8090"
 
-    audit = validate_brain_audit_snapshot({
-        "recall_budget": {"tokenizer": BRAIN_PINNED_TOKENIZER, "max_tokens": 2048},
-        "native_references": [{"kind": "skill", "id": "C-12"}, {"kind": "proposition", "id": "X-4"}],
-        "maintenance_cycles": 2,
-    })
-    assert audit["host_audit_only"] is True
-    assert audit["native_reference_count"] == 2
+    assert BRAIN_PINNED_TOKENIZER == "o200k_base@tiktoken-rs-0.12"
+    for tok in ("o200k_base@tiktoken-rs-0.12", "o200k_base@tiktoken-rs-0.12.0"):
+        audit = validate_brain_audit_snapshot({
+            "recall_budget": {"tokenizer": tok, "max_tokens": 2048},
+            "native_references": [{"kind": "skill", "id": "C-12"}, {"kind": "proposition", "id": "X-4"}],
+            "maintenance_cycles": 2,
+        })
+        assert audit["host_audit_only"] is True
+        assert audit["native_reference_count"] == 2
+        assert audit["tokenizer"] == tok
 
     with pytest.raises(AdapterLifecycleError):
         validate_brain_audit_snapshot({"recall_budget": {"tokenizer": "wrong"}, "native_references": []})

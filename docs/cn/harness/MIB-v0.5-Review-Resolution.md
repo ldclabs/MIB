@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=docs/harness/MIB-v0.5-Review-Resolution.md sha256=491173e8e7f1ae327593f2686ec1dc8029eb2a864fa04518187310b0af78cdd1 -->
+<!-- mib-doc-sync: source=docs/harness/MIB-v0.5-Review-Resolution.md sha256=b1fa87f09e0ec207c2e5aa7259175330b594ac1bf58196de84976b9cc2f308d0 -->
 # 2026-09-23 第二轮设计审查实施台账
 
 实施版本 **0.14.3**，Core 度量版本 **0.5.0**，题库报告 **0.6.0**。Core 开发 Profile 为 **0.5.0**；Mechanism Challenges 和 Brain 产品回归 Profile 以及产品程序为 **0.2.0**（因为共享生成器变更了它们的实例）。场景格式保持为 **0.2**。内存后端报告、纵向度量及内嵌的原生工作流契约保持不变。
@@ -119,6 +119,7 @@ python -m mib_runner.same_model_cli examples/same-model/same-model-generated.stu
 - **机会水平校正报告：** 程序经过重新设计，使零记忆底分直接为 0 而非报告并减去。在某些探针中，候选池猜测仍具有微小的正期望得分；Track A 报告了 B0，Track B 尚无实测底分。
 - **合并相关消融**（每实例运行一次“扣留全部支持”）与遗留/实验代码的**物理拆包**尚未实施；目前仅强制执行了导入边界，且 `diagnostics: "off"` 在不需要的地方移除了各项对照。
 - **表层措辞库可读性**仅做了结构校验；真实模型阅读独立编写的措辞库是否与公开语法一样顺畅，仍是一个实证问题。
+- **中文镜像文档**（`docs/cn/`、`README_cn.md`）独立维护，可能滞后于英文原文。
 
 审查、实现与回归验证署名：**Claude Opus 5.5**（Anthropic），2026-09-23；第三轮审查及其实现署名：**Claude Fable 5.1**（Anthropic），2026-09-24。未使用子智能体（subagents）。
 
@@ -132,3 +133,29 @@ python -m mib_runner.same_model_cli examples/same-model/same-model-generated.stu
 | 内核哈希与多臂 Track A | `measurement_kernel_digest()` 与外围工具链解耦；多跳检索实施单次决策 `1.0x` 累计唯一预算硬封顶；`same_model_calibration` 支持 `persisted_state`；`backend_benchmark` `0.3.0` 支持 `baseline_arms: ["B0", "B1", "B2", "B3"]` 拉丁方旋转、`memory_pressure` 预检、`retry_rate_balanced` 与 `paired_comparisons`。 |
 | 下一代 `v2` 认知机制 | 修复 `discourse.py` 跨交织干扰悬空指代；对齐 `MIB-Core-0.2-Frozen-Candidate` 至 `[0, 100, 1000]`（`canonical_rung: 2`）；高熵抗去重干扰；零答案泄露的症状反馈因果状态机 `mib.causal_pipeline.v2`（`mib.causal_workflow.v2`、`mib.causal_transfer.v2`）；虚拟时钟截止期与多事件合取前瞻记忆（`mib.prospective_temporal.v2`）；跨会话持久化字节/Token 存储预算硬约束（`mib.budgeted_retention.v2`、`MIB-Core-0.3-NextGen-Dev`、`MIB-Core-0.3-Session-Budgeted-Dev`）。 |
 | 分层认识论校准与留存率 | 支持 `rubric_mode: "layered"`（`eval-structured-value`），独立输出 `value_accuracy`、`epistemic_status_accuracy`、`epistemic_calibration_brier`、10 分箱 `expected_calibration_error`（ECE）、前瞻发射 Precision/Recall/F1 明细及对数尺度不变留存率 `log_retention_auc` 与 `relative_retention_ratio`。 |
+
+## 实现 0.16.1（针对 commit 859dae7 的审查修复）
+
+实现版本 **0.16.1**，度量修订版 **0.6.1**，题库报告 **0.7.1**，后端报告 **0.3.1**。除两项标明*通过代码走查发现*（*by reading*）的问题外，下列每一项缺陷在修复前均已在 0.16.0 上复现；回归测试位于 `tests/test_review_0161_regressions.py`。
+
+| 0.16.0 审查发现 | 修复变更 | 验证证据 |
+|---|---|---|
+| `mib.prospective_temporal.v2` 采用子串匹配对截止期探针计分。 | 所有带权重的生成式发射探针统一采用完整生命周期评估器；通过 `scored_elsewhere` 保持两项承诺彼此独立。 | 罗列所有人名与主题的策略以及忽略触发时机的策略此前均得 0.5 分，现均得 0 分；仅在合取承诺上出错的 Agent 保留其截止期承诺得分。 |
+| Track A、固定模型与迁移诊断路径转发了隔离模式却漏传了存储上限，且报告仍能通过核验。 | `session_run_options` 成为跨会话契约的唯一真值源；运行记录每次边界状态的大小与去向，核验器将其与 Profile 上限交叉核对。 | 在 4,096 字节上限下，某后端此前跨边界携带了 10,854 字节；现该超限状态被直接丢弃，任何篡改上限、大小或恢复去向的报告均被拒绝。 |
+| 中性干扰在事件数超过 100 时携带了可见的 `[ops-sync #0001-…]` 标记，甚至波及 v1 程序且未变更版本号。 | 移除可见标记与按数量自动触发逻辑；`high_entropy_interference` 改为显式声明参数（Frozen Candidate 为全部 7 个程序显式声明）。 | 此前 1,000 行中可仅凭标记将 607 行干扰与证据剥离；现 300 事件阶梯上的 v1 观测流与 859dae7 之前逐字一致。 |
+| 多臂顺序按全局单元索引轮转。 | 升级为 `stratified_latin_rotation_v2`。 | 此前 3 臂 × 3 档位下每个记忆臂总是固定首发同一档位；现 2、3、5 臂在任一档位内的次序频数差至多为 1。 |
+| 题库级 ECE 对各实例 ECE 直接取均值。 | 改为池化分箱计算并输出分箱以供独立复算。 | 某校准良好的模拟 Agent 按实例均值读数为 0.268，池化后真实 ECE 为 0.002。 |
+| 度量内核摘要遗漏了 `util.py`、`benchmark.py` 与 `learning/workflow.py`。 | 补齐纳入，并显式列出排除模块及理由。 | 回归测试直接从源码解析并校验导入闭包。 |
+| Stdio 超时仅覆盖响应的首字节到达时间。 | `jsonl_pipe.py` 统一服务 Agent、记忆后端与本地模型客户端，以单一截止期覆盖请求写入与完整行读取。 | 不完整行此前可将 0.5 s 超时拖延至约 6 s（适配器）与 5 s（模型客户端），不读取 2 MB 请求的对端也会阻塞 6 s；现严格按截止期终止。 |
+| 本地模型客户端（`subprocess_jsonl`）超时后仍继续复用进程，导致迟到回答被当作下一次请求的回答（早于 0.16.0 的遗留缺陷）。 | 超时立即终止子进程，后续请求显式报错。 | 复现中第 2 次请求曾读到第 1 次请求产出的文本；现彻底阻断。 |
+| SDK 宿主在 `export_artifacts` 上忽略了 `scope` 参数。 | 目前仅定义 `"all"`；传输层 Schema 与双端 SDK 宿主拒绝任何其他取值。 | 未知的 `scope` 此前会导出全部产物；现返回校验错误。 |
+| 传输层 Schema 仅约束外层信封；仅支持 v0.1 的 Agent 仍响应 v0.2 路由，且不匹配或未知协议版本被放行。 | 按操作严格绑定请求体与响应体；Python 与 TypeScript 宿主对不匹配协议返回 404 或 400。 | 空的 `observe` 与 `restore` 请求体此前可蒙混过关；现实测 Agent 与后端通信全量校验。 |
+| `memory_backend` 配置白名单放行了构造函数拒绝的字段名。 | 允许字段严格对齐构造函数签名。 | `max_transport_retries` 此前触发 `TypeError`，而合法的 `transport_retries` 却被拒绝；现已对齐。 |
+| 参考分词估计器与 `tiktoken` 在部分文本上存在微小偏差，且 Python 与 TypeScript 在罕见空白字符上切分不一致。 | 检索预算满足任一计量器即视为合规；TypeScript 对齐 Python 空白字符集。 | 256 条抽样文本中此前有 4 条低估；20,000 条模糊测试字符串上 Python/TypeScript 分词差异从 4,657 例降至 0 例。 |
+| *代码走查发现：* 失败的配对置信区间被静默丢弃，且迁移诊断隐藏了其模型调用消耗。 | 显式报告 `paired_ci_unavailable` 以及迁移诊断的运行次数、模型用量与核验范围边界。 | 新增配对区间回归测试；迁移诊断仍声明为不可从报告离线重放。 |
+
+本地验证：在 Python 3.13（安装 `tiktoken`）与 Python 3.10（未安装 `tiktoken`）上均为 **675 passed, 8 skipped**，外加中英文镜像同步检查（同步更新中文镜像后通过）。5 项跳过需要评测方私有题库包，3 项跳过需要 Linux 命名空间。`examples/validation/measurement-0.6.1.json` 保存精简验证记录（`measurement-0.6.0.json` 归为历史记录）。42 模板 stub 运行保持 `fairness_valid: true` 与 `release_eligible: false`。上述均不属于真实模型实证。
+
+尚未完成：迁移诊断暂不支持仅凭后端报告离线重放。
+
+审查与修复署名：**Claude Opus 5.6**（Anthropic），2026-12-26。未使用子智能体，亦未执行外部模型调用。

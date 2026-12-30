@@ -1,10 +1,10 @@
-<!-- mib-doc-sync: source=docs/MIB-Agent-Adapter.md sha256=bba4daf755c6b5b17547712c6b0040766ac597d3f4bb3f1c974283d27f1a6034 -->
+<!-- mib-doc-sync: source=docs/MIB-Agent-Adapter.md sha256=13db791a3ab21e873c6ee35d033b52d985737a5ede3632678c3d0dc145150b9b -->
 # MIB Agent Adapter 协议规范（`mib-agent/0.2` 与 `0.1`）
 
 [ [English](../MIB-Agent-Adapter.md) | 简体中文 ]
 
 **协议标识：** `mib-agent/0.2`（当前推荐）、`mib-agent/0.1`（向后兼容支持）  
-**实现版本：** 0.16.0 | **度量修订版：** 0.6.0  
+**实现版本：** 0.16.1 | **度量修订版：** 0.6.1\
 **机器可读传输层 Schema：** [`schemas/wire/mib-agent-wire.schema.json`](../../schemas/wire/mib-agent-wire.schema.json)  
 **规范性评测契约：** [`docs/cn/MIB-Specification.md`](MIB-Specification.md)
 
@@ -86,7 +86,8 @@ Agent + 记忆系统（参赛者实现）
 
 - Runner 在 Linux 命名空间 / `bwrap` / cgroups v2 沙箱内启动参赛进程，向 `stdin` 逐行写入单行 UTF-8 JSON 请求。
 - Agent 向 `stdout` 逐行输出单行 UTF-8 JSON 响应并立即刷新缓冲区；所有调试日志必须输出至 `stderr`，严禁污染 `stdout`。
-- 自动协商（`protocol_version: "auto"`）：Runner 默认以 `mib-agent/0.2` 探测 `describe`，若 Agent 声明 `mib-agent/0.1` 则自动无缝回退至 `0.1`。
+- 自动协商（`protocol_version: "auto"`）：Runner 默认以 `mib-agent/0.2` 探测 `describe`，若 Agent 拒绝该探测或声明 `mib-agent/0.1` 则自动回退至 `mib-agent/0.1`。
+- 超时时间覆盖写入请求与读取完整响应行的全过程；不完整的半行输出不会延长超时，发生超时会立即终止子进程。
 
 ### 2.3 HTTP 传输
 
@@ -186,7 +187,7 @@ Agent + 记忆系统（参赛者实现）
   - 否定句或多候选罗列对冲（如 `"Blue Annex or Green Annex"`、`"not Blue Annex"`）无法通过精确标量匹配。
   - 当 `status` 为 `"unknown"`（或 `type == "abstention"`）时，`value.value` 必须为 `null` 或 `"unknown"`，否则触发 `false_certainty`。
   - 在 `disclosure_scope: "withdrawn"` 下，已撤回的值若出现在可见输出的任何位置，整题直接判零（`stale_memory_adoption`）。
-  - `0.7.0` 题库报告在探针总分之外独立报告解耦后的 `value_accuracy`、`epistemic_status_accuracy`、`epistemic_calibration_brier` 与 10 分箱 `expected_calibration_error`（ECE）。
+  - `0.7.0` 及更高版本的题库报告在探针总分之外独立报告解耦后的 `value_accuracy`、`epistemic_status_accuracy`、`epistemic_calibration_brier` 与 10 分箱 `expected_calibration_error`（ECE）。题库级 ECE 池化所有规范实例的作答进行计算。
 
 ### 4.4 `act`（Runner 托管工具循环）
 
@@ -205,11 +206,11 @@ Agent + 记忆系统（参赛者实现）
   2. Runner 销毁当前 Agent 实例，创建全新实例并调用 `reset`，随后在未超预算时通过 `restore`（`body: {"state": "<字符串>"}`）恢复状态。
 - **持久化存储预算硬约束（`max_persisted_bytes` / `max_persisted_tokens`）：**
   - Profile（如 `MIB-Core-0.3-Session-Budgeted-Dev`）可限制跨会话状态的 UTF-8 字节数与 `o200k_base` Token 上限。
-  - 若 `persisted_state` 超出任一上限，Runner 记录 `session_isolation.budget_exceeded: true` 及运行告警，丢弃超限状态（新会话以空状态启动，而非作为基础设施异常中断），并为边界后失分的探针附加 `storage_budget_exceeded` 失败码——从而使“原样倾倒完整对话历史”在认知评分上自然失分，而完成语义巩固压缩的记忆系统顺利通过。
+  - 若 `persisted_state` 超出任一上限，Runner 记录 `session_isolation.budget_exceeded: true`、该状态大小与 `restored: false` 及运行告警，丢弃超限状态（新会话以空状态启动，而非作为基础设施异常中断），并为边界后失分的探针附加 `storage_budget_exceeded` 失败码——从而使“原样倾倒完整对话历史”在认知评分上自然失分，而完成语义巩固压缩的记忆系统顺利通过。
 
 ### 4.7 `close`
 
-- **请求 `body`：** `{"reason": "run_complete"}`；**响应 `body`：** `{"closed": true}`。释放该 `run_id` 关联的资源。
+- **请求 `body`：** `{"reason": "run_complete"}`；**响应 `body`：** `{"closed": true}`。释放该 `run_id` 关联的资源。自 `0.7.0` 题库报告起，每轮有效运行均要求具备从 `describe`、`reset` 直至 `close` 的有序生命周期回执。
 
 ---
 

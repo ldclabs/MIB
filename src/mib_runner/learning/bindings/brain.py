@@ -13,11 +13,16 @@ from typing import Any
 from ...adapter_contract import AdapterLifecycleError
 from ...memory_backend import PROTOCOL_V2
 
-BRAIN_PINNED_TOKENIZER = "o200k_base@tiktoken-rs-0.12.0"
+BRAIN_PINNED_TOKENIZER = "o200k_base@tiktoken-rs-0.12"
+BRAIN_LEGACY_PINNED_TOKENIZER = "o200k_base@tiktoken-rs-0.12.0"
+BRAIN_PINNED_TOKENIZERS = frozenset({
+    BRAIN_PINNED_TOKENIZER,
+    BRAIN_LEGACY_PINNED_TOKENIZER,
+})
 
 
 def validate_budget(recall: dict[str, Any]) -> None:
-    if recall.get("tokenizer") != BRAIN_PINNED_TOKENIZER:
+    if recall.get("tokenizer") not in BRAIN_PINNED_TOKENIZERS:
         raise AdapterLifecycleError("missing pinned P5 Recall tokenizer")
 
 

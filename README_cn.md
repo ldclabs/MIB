@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=README.md sha256=3577e22bb96d878dfbc6c615967f20c5ab53f85eb082836754cec042dfdc61a9 -->
+<!-- mib-doc-sync: source=README.md sha256=1560f282c834babf1e5831a4323ee4cf54a26895022e8d562ca297cbc43e07b8 -->
 # MIB —— 记忆智能基准（Memory Intelligence Benchmark）
 
 [ [English](README.md) | 简体中文 ]
@@ -107,7 +107,7 @@ MIB 评测的不是一个孤立的检索器模块。
 
 ## MIB 评测维度
 
-MIB-Core 在度量修订版 0.6.0（场景格式 v0.2，实现版本 v0.16.0）中评测六个核心能力维度：
+MIB-Core 在度量修订版 0.6.1（场景格式 v0.2，实现版本 v0.16.1）中评测六个核心能力维度：
 
 | 能力维度 | 评测核心问题 |
 | --- | --- |
@@ -270,7 +270,7 @@ MIB 还会深度评测智能体能否从实际行动交互中吸取经验教训�
 | `MIB-Core-0.2-Pilot-Dev` | 7 | 单档位（100 事件）有界预算同模型先导实验 |
 | `MIB-Core-0.2-Horizon-Dev` | 7 | 超长可见历史（100 / 2,000 / 10,000 事件），仅头条指标 |
 | `MIB-Core-0.2-Frozen-Candidate` | 7 | 12 种子 MIB-M 冻结候选（0 / 100 / 1000 事件，规范档位 2），分层置换门控 |
-| `MIB-Core-0.3-NextGen-Dev` | 7 | 度量 0.6.0 下一代认知机制：症状反馈因果状态机、虚拟时钟/合取前瞻记忆、分层认识论校准 |
+| `MIB-Core-0.3-NextGen-Dev` | 7 | 下一代认知机制：症状反馈因果状态机、虚拟时钟/合取前瞻记忆、分层认识论校准 |
 | `MIB-Core-0.3-Session-Budgeted-Dev` | 7 | 强制 `persisted_state` 会话隔离并实施 `max_persisted_bytes` / `max_persisted_tokens` 存储预算硬约束 |
 
 `interference_tokens` 作为遗留字段名保留，代表**按空格分隔的词数（whitespace words）**，而非分词器 tokens。不能由此推断出上下文溢出结论。Runner 遥测数据测量序列化字节数与挂钟耗时；模型遥测则单独记录模型提供方给出的 token 消耗。
@@ -459,9 +459,19 @@ B3 —— 启发式显著性检索基线（Heuristic Salience Retrieval）
 
 ## 当前开发进展
 
-MIB 采用场景格式 v0.2、度量修订版本 **0.6.0**、题库报告 **0.7.0**、记忆后端报告 **0.3.0** 与实现版本 **0.16.0**（同时对历史 `0.1.0`–`0.6.0` 题库报告、`0.1.0`–`0.2.1` 后端报告及 `0.1.0`–`0.2.0` 同模型校准报告保持 100% 向后可验）。
+MIB 采用场景格式 v0.2、度量修订版本 **0.6.1**、题库报告 **0.7.1**、记忆后端报告 **0.3.1** 与实现版本 **0.16.1**。早期版本生成的报告按其各自声明的版本规则核验；绑定源码的报告（包括题库报告 0.7.0）需使用生成它们的对应源码包进行核验。
 
-实现版本 **0.16.0** 完成了协议统一、度量内核与下一代认知机制的全面升级：
+实现版本 **0.16.1** 修正了 0.16.0 中的多处审查发现，受影响程序与 Profile 的得分不可与 0.6.0 直接对比：
+
+- `mib.prospective_temporal.v2` 此前对毫无记忆或忽略时间触发条件的策略给予了一半分，现两者均得 0 分，且每个探针仅对归属自身的承诺独立计分；
+- `max_persisted_bytes` / `max_persisted_tokens` 存储预算上限现统一作用于包括 Track A、固定模型校准与迁移诊断单元在内的所有执行路径，并在报告中记录每次会话边界状态的大小与恢复去向；
+- 高熵干扰改为显式声明的程序参数且移除可见标签，使 v1 程序保持与 0.5 一致的观测流；
+- 校准误差（ECE）改为池化所有规范实例的作答分箱计算而非对实例 ECE 取均值，且后端多臂顺序在每个阶梯档位内均衡旋转；
+- 传输层 Schema 按操作绑定请求与响应体，HTTP 宿主仅响应路由对应的协议版本，stdio 超时覆盖完整请求读写全过程，杜绝本地模型超时后的迟到回答串入下一次请求。
+
+详见[审查发现与验证证据](docs/cn/harness/MIB-v0.5-Review-Resolution.md#实现-0161针对-commit-859dae7-的审查修复)。
+
+实现版本 **0.16.0** 引入了：
 
 - **统一 v0.2 双端协议与 SDK 对齐：** 同步演进 `mib-agent/0.2` 与 `mib-memory-backend/0.2` 并提供机器可读传输层 Schema（`schemas/wire/*.schema.json`）；统一 `persisted_state` 能力预检与 `export_state`/`restore`；新增无端口依赖的 `StdioMemoryBackend` JSONL 传输与 `AO` 产物内省（`artifact_introspection`）；对齐 Python 与零依赖 TypeScript SDK 的按 `run_id` 串行锁、防 TTL 误驱逐、`(operation, request_id)` 幂等缓存以及 `o200k_base@mib-ref-v1` 分词预算裁剪；
 - **内核级哈希解耦与统一多臂 Track A 引擎：** 将 `measurement_kernel_digest` 与外围 CLI/服务/SDK 维护解耦；对 `SameModelAgent` 多跳记忆工具实施**单次决策 `1.0x` 累计唯一记忆预算**硬封顶；在 `same_model_calibration` 中支持 `persisted_state` 会话隔离；将 `backend_benchmark`（`0.3.0`）升级为支持 `B0..B3` 多臂拉丁方旋转、记忆压力预检、`retry_rate_balanced` 审计、配对基线增益对比及可选 `AO` 形成效率诊断的统一 Track A 引擎；
@@ -470,7 +480,7 @@ MIB 采用场景格式 v0.2、度量修订版本 **0.6.0**、题库报告 **0.7.
 
 此前 0.14.3 / 0.15.x 的工程特性完整保留：按实际生成的探针检查 Agent 能力，复核题库报告中的执行次数与会话证据，并将额外参考组和因果对照计入同模型预算。单场景命令也会执行用户指定的提交。详见[审查与验证记录](docs/cn/harness/MIB-v0.5-Review-Resolution.md)。
 
-Pack 报告 **0.6.0** 增加内容跟随证据、条件计分记录以及干预调度策略；报告 0.5.0 增加了显式生命周期成功门禁与可重验失败证据。评测方控制的 HTTP memory backend 接缝已支持固定业务模型的 B0/candidate 对照；集成 Bot 仍属于 Track B。未测成本保留未知，不能按 0 汇总。协议、可运行命令、公平性与实证边界见[运行时 backend 文档](docs/harness/MIB-Memory-Backend.md)。
+Pack 报告 **0.6.0** 增加内容跟随证据、条件计分记录以及干预调度策略；报告 0.5.0 增加了显式生命周期成功门禁与可重验失败证据。评测方控制的 HTTP memory backend 接缝已支持固定业务模型的 B0/candidate 对照；集成 Bot 仍属于 Track B。未测成本保留未知，不能按 0 汇总。协议、可运行命令、公平性与实证边界见[运行时 backend 文档](docs/cn/harness/MIB-Memory-Backend.md)。
 
 2026-09-23 第二轮审查在度量修订版本 **0.5.0** 中实现（[审查报告](docs/reviews/MIB-Design-Review-2026-09-23b.md)，[台账](docs/cn/harness/MIB-v0.5-Review-Resolution.md)）：
 
@@ -654,7 +664,7 @@ mib compare /tmp/mib-agent-a.json /tmp/mib-agent-b.json
 
 该 pilot 固定了 7 种机制、单个阶梯档位（100 个干扰事件）、5 个独立种子、1 次重复运行以及统一的 3,500 字符上下文预算；中位数可见历史约为该预算的 4.2 倍，且预检会拒绝预算未实质生效的有界实验。业务模型观测决策采用公开的 `environment_event` 类型；所有观测依然进入记忆形成。这不属于发布级校准。现有的 `.stub.json` 与 `.external-http.json` 配置分别覆盖冒烟测试与完整校准。小规模 pilot 的结果用于指导下一步预先登记的样本计划，不能确立通用的优越性。
 
-从先前修订版本保留下来的 Core fixture 示例保留其原始源/版本标识。新的验证证据必须声明度量修订版本 0.5.0（见 `examples/validation/measurement-0.5.0.json`）；旧报告需要其匹配的可执行源码包。
+从先前修订版本保留下来的 Core fixture 示例保留其原始源/版本标识。新的验证证据必须声明当前度量修订版本 0.6.1（见 `examples/validation/measurement-0.6.1.json`）；旧报告需要其匹配的可执行源码包。
 
 从生成程序中实例化生成单个场景（种子为 7，阶梯档位 rung 1 = 20 个干扰事件）：
 
