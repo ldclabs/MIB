@@ -575,7 +575,7 @@ def test_stdio_negotiation_reaches_agents_that_speak_a_single_version(only):
 @pytest.mark.parametrize("spec,cls", [
     ({"transport": "http", "base_url": "http://127.0.0.1:1", "timeout_seconds": 1, "allow_remote_http": False,
       "protocol_version": "auto", "transport_retries": 2, "api_key_env": "MIB_TEST_KEY"}, HttpMemoryBackend),
-    ({"transport": "stdio", "command": [sys.executable, "-c", "pass"], "env": {}, "timeout_seconds": 1,
+    ({"transport": "stdio", "command": [sys.executable, "-c", "pass"], "env": {}, "stage": [], "timeout_seconds": 1,
       "protocol_version": "auto", "transport_retries": 1}, StdioMemoryBackend),
 ])
 def test_every_accepted_backend_field_reaches_the_transport(spec, cls, monkeypatch):
@@ -588,6 +588,63 @@ def test_every_accepted_backend_field_reaches_the_transport(spec, cls, monkeypat
     assert set(spec) - {"transport"} <= set(inspect.signature(cls).parameters)
     with pytest.raises(ValueError, match="unknown"):
         backend_factory({**spec, "max_transport_retries": 2})
+
+
+def test_stdio_backend_factory_resolves_and_validates_stage(tmp_path):
+    from mib_runner.sandbox import SandboxPolicyError
+
+    script = tmp_path / "echo_backend.py"
+    script.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "marker = Path('data/marker.txt').read_text(encoding='utf-8').strip()\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    print(json.dumps({\n"
+        "        'mib': '0.2', 'protocol': 'mib-memory-backend/0.2',\n"
+        "        'run_id': req.get('run_id'), 'request_id': req.get('request_id'),\n"
+        "        'status': 'ok', 'body': {\n"
+        "            'protocol': 'mib-memory-backend/0.2',\n"
+        "            'implementation': {'name': 'Staged', 'version': '0.1'},\n"
+        "            'capabilities': {'observe': True, 'retrieve': True, 'maintenance': True,\n"
+        "                             'session_boundary': True, 'virtual_time': True, 'run_isolation': True},\n"
+        "            'identity': {'marker': marker},\n"
+        "        },\n"
+        "    }), flush=True)\n",
+        encoding="utf-8",
+    )
+    marker_file = tmp_path / "marker.txt"
+    marker_file.write_text("staged-ok\n", encoding="utf-8")
+
+    spec = {
+        "transport": "stdio",
+        "command": [sys.executable, "echo_backend.py"],
+        "stage": [
+            {"source": "echo_backend.py", "dest": "echo_backend.py"},
+            {"source": "marker.txt", "dest": "data/marker.txt"},
+        ],
+        "protocol_version": PROTOCOL_V2,
+    }
+    backend = backend_factory(spec, base_dir=tmp_path)()
+    try:
+        desc = backend.describe()
+        assert desc["identity"]["marker"] == "staged-ok"
+    finally:
+        backend.shutdown()
+
+    for bad_stage in ("not-a-list", [{"source": "a"}], [{"source": "a", "dest": "b", "extra": "c"}], [{"source": "", "dest": "b"}]):
+        with pytest.raises(ValueError, match="stage"):
+            backend_factory({"transport": "stdio", "command": [sys.executable, "-c", "pass"], "stage": bad_stage})
+
+    with pytest.raises(ValueError, match="unknown"):
+        backend_factory({"transport": "http", "base_url": "http://127.0.0.1:1", "stage": []})
+
+    escaping = backend_factory(
+        {"transport": "stdio", "command": [sys.executable, "-c", "pass"], "stage": [{"source": "marker.txt", "dest": "../escape.txt"}]},
+        base_dir=tmp_path,
+    )
+    with pytest.raises(SandboxPolicyError):
+        escaping()
 
 
 def test_retrieval_budget_accepts_either_sanctioned_o200k_counter(monkeypatch):

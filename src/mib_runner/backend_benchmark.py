@@ -75,14 +75,40 @@ def resolve_baseline_arms(settings: dict[str, Any] | None) -> tuple[str, ...]:
     return tuple(b for b in SUPPORTED_BASELINES if b in raw)
 
 
-def backend_factory(spec: dict[str, Any]):
+def _resolve_stage(stage: Any, base_dir: Path | None) -> list[dict[str, str]] | None:
+    if stage is None:
+        return None
+    if not isinstance(stage, list):
+        raise ValueError("stdio memory_backend stage must be a list of {source, dest} objects")
+    root = base_dir.resolve() if base_dir is not None else None
+    resolved: list[dict[str, str]] = []
+    for row in stage:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"source", "dest"}
+            or not isinstance(row["source"], str)
+            or not row["source"]
+            or not isinstance(row["dest"], str)
+            or not row["dest"]
+        ):
+            raise ValueError("each stdio memory_backend stage entry must contain non-empty string 'source' and 'dest'")
+        src = Path(row["source"])
+        if not src.is_absolute() and root is not None:
+            src = (root / src).resolve()
+        resolved.append({"source": str(src), "dest": row["dest"]})
+    return resolved
+
+
+def backend_factory(spec: dict[str, Any], *, base_dir: str | Path | None = None):
     transport = spec.get("transport")
     is_stdio = transport == "stdio" or (transport is None and "command" in spec)
     if is_stdio:
-        allowed = {"transport", "command", "env", "timeout_seconds", "protocol_version", "transport_retries"}
+        allowed = {"transport", "command", "env", "stage", "timeout_seconds", "protocol_version", "transport_retries"}
         if set(spec) - allowed:
             raise ValueError(f"unknown stdio memory_backend fields: {sorted(set(spec) - allowed)}")
         kwargs = {k: v for k, v in spec.items() if k != "transport"}
+        if "stage" in kwargs:
+            kwargs["stage"] = _resolve_stage(kwargs["stage"], Path(base_dir) if base_dir is not None else None)
         return lambda: StdioMemoryBackend(**kwargs)
     allowed = {
         "transport", "base_url", "timeout_seconds", "api_key_env",
@@ -619,7 +645,10 @@ def run_backend_benchmark(
             pressure,
         )
 
-    factory = candidate_factory or backend_factory(cfg["memory_backend"])
+    factory = candidate_factory or backend_factory(
+        cfg["memory_backend"],
+        base_dir=Path(experiment_path).resolve().parent,
+    )
     probe_backend = factory()
     try:
         descriptor = check_backend_descriptor(probe_backend.describe())

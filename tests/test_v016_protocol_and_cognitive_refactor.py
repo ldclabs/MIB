@@ -246,8 +246,12 @@ if __name__ == "__main__":
     )
 
     backend = StdioMemoryBackend(
-        [sys.executable, str(server_script)],
-        env={"PYTHONPATH": str(BASE / "src")},
+        [sys.executable, "stdio_mem_server.py"],
+        stage=[
+            {"source": str(server_script), "dest": "stdio_mem_server.py"},
+            {"source": str(BASE / "src"), "dest": "src"},
+        ],
+        env={"PYTHONPATH": "src"},
         protocol_version="auto",
     )
     try:
@@ -518,8 +522,12 @@ if __name__ == "__main__":
         },
         "memory_backend": {
             "transport": "stdio",
-            "command": [sys.executable, str(server_script)],
-            "env": {"PYTHONPATH": str(BASE / "src")},
+            "command": [sys.executable, "backend_stdio.py"],
+            "stage": [
+                {"source": "backend_stdio.py", "dest": "backend_stdio.py"},
+                {"source": str(BASE / "src"), "dest": "src"},
+            ],
+            "env": {"PYTHONPATH": "src"},
             "protocol_version": "auto",
         },
         "execution": {

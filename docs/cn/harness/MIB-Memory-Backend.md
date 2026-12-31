@@ -1,4 +1,4 @@
-<!-- mib-doc-sync: source=docs/harness/MIB-Memory-Backend.md sha256=83de8efb57dae0bcbcf65ff9d44e9de9e48897b79c3c9785bd487e016cb15cf7 -->
+<!-- mib-doc-sync: source=docs/harness/MIB-Memory-Backend.md sha256=da50cd12f8c84261417b1177cb89033e915899ca8d380325b7dbaee21ea6684d -->
 # 运行时记忆后端与多臂 Track A 评测契约
 
 [ [English](../../harness/MIB-Memory-Backend.md) | 简体中文 ]
@@ -24,7 +24,7 @@
   - 支持配置字段：`base_url`、`timeout_seconds`、`api_key_env`、`allow_remote_http`、`protocol_version`、`transport_retries`。
 - **Stdio JSONL 传输（`StdioMemoryBackend`）：**
   - 配置 `"memory_backend": {"transport": "stdio", "command": ["python3", "my_backend.py"], "protocol_version": "auto"}` 即可通过标准输入输出 JSONL 驱动本地 Python/Node/Rust 记忆引擎，无需监听任何 TCP 端口，兼容禁网沙箱。
-  - 支持配置字段：`command`、`env`、`timeout_seconds`、`protocol_version`、`transport_retries`。超时覆盖写入请求与读取完整响应行的全过程；发生超时会终止子进程且绝不触发协议降级回退。
+  - 支持配置字段：`command`、`env`、`stage`、`timeout_seconds`、`protocol_version`、`transport_retries`。可通过 `stage: [{"source": "...", "dest": "..."}]` 将本地脚本或依赖目录复制到沙箱工作目录（相对 `source` 路径相对实验配置文件所在目录解析）。超时覆盖写入请求与读取完整响应行的全过程；发生超时会终止子进程且绝不触发协议降级回退。
 - **只读操作有界传输重试与写操作幂等：** 只读操作（`describe`、`retrieve`、`attention`、`expand`、`export_state`、`export_artifacts`）在瞬态连接中断时以相同 `request_id` 重试一次；变更操作依托服务端 `MemoryBackendHost` 的 `(operation, request_id)` 幂等缓存与单 `run_id` 串行锁。
 
 | 操作 / 字段 | 能力标识 | 用途 |

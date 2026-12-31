@@ -23,7 +23,7 @@ All requests and responses conform to `schemas/wire/mib-memory-backend-wire.sche
 - **Stdio JSONL transport (`StdioMemoryBackend`):**
   - Configure `"memory_backend": {"transport": "stdio", "command": ["python3", "my_backend.py"], "protocol_version": "auto"}`.
   - Runs local Python/Node/Rust memory engines over newline-delimited JSON without opening TCP ports, fully compatible with socket-restricted sandboxes.
-  - Fields: `command`, `env`, `timeout_seconds`, `protocol_version`, `transport_retries`. The timeout covers writing the request and reading the complete response line. A timeout ends the process and never triggers protocol fallback.
+  - Fields: `command`, `env`, `stage`, `timeout_seconds`, `protocol_version`, `transport_retries`. Use `stage: [{"source": "...", "dest": "..."}]` to copy local scripts or dependencies into the sandbox workdir (relative `source` paths resolve against the experiment file directory). The timeout covers writing the request and reading the complete response line. A timeout ends the process and never triggers protocol fallback.
 - **Bounded read-only transport retries:** Read-only operations (`describe`, `retrieve`, `attention`, `expand`, `export_state`, `export_artifacts`) retry transient transport disconnects once while reusing the identical `request_id`; mutating operations (`reset`, `observe`, `maintain`, `session_boundary`, `restore`, `inject_artifacts`) rely on server-side `(operation, request_id)` idempotency caches (`MemoryBackendHost`).
 
 ### Core & `0.2` Capabilities
