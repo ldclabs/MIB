@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -344,6 +345,258 @@ class OpenAICompatibleChatClient:
         return None
 
 
+def _normalize_gemini_thinking_config(raw: dict[str, Any]) -> dict[str, Any]:
+    cfg: dict[str, Any] = {}
+    for k, v in raw.items():
+        if v is None:
+            continue
+        if k in {"includeThoughts", "include_thoughts"}:
+            cfg["includeThoughts"] = bool(v)
+        elif k in {"thinkingBudget", "thinking_budget"}:
+            cfg["thinkingBudget"] = int(v)
+        elif k in {"thinkingLevel", "thinking_level"}:
+            cfg["thinkingLevel"] = str(v).strip().upper()
+        else:
+            cfg[k] = v
+    return cfg
+
+
+def _resolve_gemini_endpoint(endpoint: str, model_id: str) -> str:
+    parsed = urllib.parse.urlparse(endpoint)
+    query_keys = {k.lower() for k, _ in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)}
+    if "key" in query_keys:
+        raise RuntimeError(
+            "refusing Gemini endpoint with URL query parameter 'key'; use api_key_env or headers instead"
+        )
+    if ":generateContent" in parsed.path or ":streamGenerateContent" in parsed.path:
+        return endpoint
+    base = endpoint.rstrip("/")
+    quoted_model = urllib.parse.quote(model_id.removeprefix("models/"), safe="")
+    if base.endswith(f"/{quoted_model}"):
+        return f"{base}:generateContent"
+    return f"{base}/{quoted_model}:generateContent"
+
+
+class GeminiGenerateContentClient:
+    """Stateless native Google Gemini GenerateContent REST adapter.
+
+    Calls ``POST {endpoint}/{model_id}:generateContent`` with ``x-goog-api-key``
+    authentication, translates ``system`` messages into ``systemInstruction``,
+    maps MIB JSON output modes to ``responseMimeType: "application/json"`` (and
+    ``responseJsonSchema`` when requested), supports optional ``thinkingConfig``,
+    strips reasoning ``thought: true`` parts from visible output text, and
+    records full ``promptTokenCount`` / ``cachedContentTokenCount`` /
+    ``thoughtsTokenCount`` / ``candidatesTokenCount`` usage telemetry.
+    """
+
+    def __init__(self, *, endpoint: str, model_id: str, timeout_s: float = 120.0,
+                 api_key_env: str | None = None, headers: dict[str, str] | None = None,
+                 thinking_config: dict[str, Any] | None = None,
+                 max_http_retries: int = 3, retry_backoff_s: float = 0.5,
+                 retry_max_backoff_s: float = 16.0) -> None:
+        self.model_id = model_id
+        self.endpoint = _resolve_gemini_endpoint(endpoint, model_id)
+        self.timeout_s = timeout_s
+        self.max_http_retries = max(0, int(max_http_retries))
+        self.retry_backoff_s = float(retry_backoff_s)
+        self.retry_max_backoff_s = float(retry_max_backoff_s)
+        self.thinking_config = (
+            _normalize_gemini_thinking_config(thinking_config)
+            if isinstance(thinking_config, dict)
+            else None
+        )
+        self.headers = dict(headers or {})
+        if api_key_env:
+            token = os.environ.get(api_key_env)
+            if not token:
+                raise RuntimeError(f"missing model API key environment variable: {api_key_env}")
+            lower_headers = {k.lower() for k in self.headers}
+            if "x-goog-api-key" in lower_headers or "authorization" in lower_headers:
+                raise RuntimeError(
+                    "model config sets both api_key_env and an explicit auth header; "
+                    "remove one so the credential in use is unambiguous"
+                )
+            _require_secure_endpoint(self.endpoint)
+            self.headers["x-goog-api-key"] = token
+
+    def identity(self) -> dict[str, Any]:
+        return {"client": "gemini_generate_content", "model_id": self.model_id, "endpoint": self.endpoint}
+
+    def _build_generation_config(self, parameters: dict[str, Any]) -> dict[str, Any]:
+        gen: dict[str, Any] = {}
+        raw_gen = parameters.get("generationConfig") or parameters.get("generation_config")
+        if isinstance(raw_gen, dict):
+            gen.update(copy.deepcopy(raw_gen))
+
+        if parameters.get("temperature") is not None:
+            gen["temperature"] = float(parameters["temperature"])
+        for key in ("maxOutputTokens", "max_output_tokens", "max_tokens"):
+            if parameters.get(key) is not None:
+                gen["maxOutputTokens"] = int(parameters[key])
+                break
+        for key in ("topP", "top_p"):
+            if parameters.get(key) is not None:
+                gen["topP"] = float(parameters[key])
+                break
+        for key in ("topK", "top_k"):
+            if parameters.get(key) is not None:
+                gen["topK"] = int(parameters[key])
+                break
+        if parameters.get("seed") is not None:
+            gen["seed"] = int(parameters["seed"])
+        for key in ("presencePenalty", "presence_penalty"):
+            if parameters.get(key) is not None:
+                gen["presencePenalty"] = float(parameters[key])
+                break
+        for key in ("frequencyPenalty", "frequency_penalty"):
+            if parameters.get(key) is not None:
+                gen["frequencyPenalty"] = float(parameters[key])
+                break
+        for key in ("candidateCount", "candidate_count"):
+            if parameters.get(key) is not None:
+                gen["candidateCount"] = int(parameters[key])
+                break
+        for key in ("stopSequences", "stop_sequences", "stop"):
+            if parameters.get(key) is not None:
+                stop_val = parameters[key]
+                gen["stopSequences"] = [stop_val] if isinstance(stop_val, str) else [str(x) for x in stop_val]
+                break
+
+        for key in ("responseMimeType", "response_mime_type"):
+            if parameters.get(key) is not None:
+                gen["responseMimeType"] = str(parameters[key])
+                break
+        for key in ("responseJsonSchema", "response_json_schema"):
+            if isinstance(parameters.get(key), dict):
+                gen["responseJsonSchema"] = copy.deepcopy(parameters[key])
+                gen.setdefault("responseMimeType", "application/json")
+                break
+        for key in ("responseSchema", "response_schema"):
+            if isinstance(parameters.get(key), dict):
+                gen["responseSchema"] = copy.deepcopy(parameters[key])
+                gen.setdefault("responseMimeType", "application/json")
+                break
+
+        rf = parameters.get("response_format")
+        if isinstance(rf, dict):
+            rf_type = rf.get("type")
+            if rf_type == "json_object":
+                gen.setdefault("responseMimeType", "application/json")
+            elif rf_type == "json_schema":
+                gen.setdefault("responseMimeType", "application/json")
+                js = rf.get("json_schema")
+                if isinstance(js, dict) and isinstance(js.get("schema"), dict):
+                    gen.setdefault("responseJsonSchema", copy.deepcopy(js["schema"]))
+
+        thinking: dict[str, Any] = dict(self.thinking_config) if self.thinking_config else {}
+        raw_thinking = parameters.get("thinkingConfig") or parameters.get("thinking_config")
+        if isinstance(raw_thinking, dict):
+            thinking.update(_normalize_gemini_thinking_config(raw_thinking))
+        top_thinking = _normalize_gemini_thinking_config({
+            k: parameters[k]
+            for k in (
+                "includeThoughts", "include_thoughts",
+                "thinkingBudget", "thinking_budget",
+                "thinkingLevel", "thinking_level",
+            )
+            if k in parameters
+        })
+        thinking.update(top_thinking)
+        if thinking:
+            gen["thinkingConfig"] = thinking
+
+        return gen
+
+    def complete(self, *, messages: list[dict[str, str]], parameters: dict[str, Any], request_id: str) -> ModelCompletion:
+        system_texts: list[str] = []
+        contents: list[dict[str, Any]] = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = str(msg.get("content", ""))
+            if role == "system":
+                if content:
+                    system_texts.append(content)
+            else:
+                gemini_role = "model" if role in {"assistant", "model"} else "user"
+                contents.append({"role": gemini_role, "parts": [{"text": content}]})
+        if not contents:
+            raise ValueError("gemini_generate_content requires at least one non-system message")
+
+        payload: dict[str, Any] = {"contents": contents}
+        if system_texts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_texts)}]}
+        gen_cfg = self._build_generation_config(parameters)
+        if gen_cfg:
+            payload["generationConfig"] = gen_cfg
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json", "X-MIB-Request-ID": request_id, **self.headers}
+        req = urllib.request.Request(self.endpoint, data=body, headers=headers, method="POST")
+        raw, retry_meta = _open_with_retry(
+            req,
+            timeout=self.timeout_s,
+            max_retries=self.max_http_retries,
+            backoff_s=self.retry_backoff_s,
+            max_backoff_s=self.retry_max_backoff_s,
+        )
+        out = json.loads(raw.decode("utf-8"))
+        if not isinstance(out, dict):
+            raise RuntimeError("invalid Gemini response: expected JSON object")
+
+        prompt_feedback = out.get("promptFeedback")
+        if isinstance(prompt_feedback, dict):
+            block_reason = prompt_feedback.get("blockReason")
+            if block_reason and block_reason != "BLOCK_REASON_UNSPECIFIED":
+                raise RuntimeError(f"Gemini prompt blocked: {block_reason}")
+
+        candidates = out.get("candidates")
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            raise RuntimeError("invalid Gemini response: expected non-empty candidates[0]")
+        cand = candidates[0]
+        finish_reason = cand.get("finishReason")
+        content_obj = cand.get("content")
+        parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
+        if not isinstance(parts, list):
+            raise RuntimeError(f"invalid Gemini response: missing candidates[0].content.parts (finishReason={finish_reason!r})")
+
+        visible_parts = [
+            p["text"]
+            for p in parts
+            if isinstance(p, dict) and p.get("thought") is not True and isinstance(p.get("text"), str)
+        ]
+        text = "".join(visible_parts)
+        if not visible_parts or (not text and finish_reason not in (None, "STOP", "FINISH_REASON_UNSPECIFIED")):
+            raise RuntimeError(f"Gemini candidate returned no visible output text (finishReason={finish_reason!r})")
+
+        raw_usage = out.get("usageMetadata")
+        if isinstance(raw_usage, dict):
+            um = dict(raw_usage)
+            # Protobuf3 JSON omits zero-valued int32 counters (e.g. cachedContentTokenCount=0
+            # on a cache miss or thoughtsTokenCount=0 on a non-thinking reply). Populate explicit
+            # zeros when usageMetadata is present so per-call breakdown totals remain complete.
+            prompt_tokens = (_int_or_none(um.get("promptTokenCount")) or 0) + (
+                _int_or_none(um.get("toolUsePromptTokenCount")) or 0
+            )
+            um["promptTokenCount"] = prompt_tokens
+            um["cachedContentTokenCount"] = _int_or_none(um.get("cachedContentTokenCount")) or 0
+            um["thoughtsTokenCount"] = _int_or_none(um.get("thoughtsTokenCount")) or 0
+            um["candidatesTokenCount"] = _int_or_none(um.get("candidatesTokenCount")) or 0
+            usage = normalize_usage(um)
+        else:
+            usage = {}
+
+        metadata: dict[str, Any] = {
+            "response_id": out.get("responseId"),
+            "model_version": out.get("modelVersion"),
+            "finish_reason": finish_reason,
+            **retry_meta,
+        }
+        return ModelCompletion(text=text, usage=usage, metadata=metadata)
+
+    def close(self) -> None:
+        return None
+
+
 class SubprocessJsonlModelClient:
     """Persistent JSONL subprocess model adapter for local servers/wrappers."""
 
@@ -445,6 +698,16 @@ def build_model_client(config: dict[str, Any]) -> ModelClient:
             endpoint=config["endpoint"], model_id=model_id,
             timeout_s=float(config.get("timeout_s", 120)),
             api_key_env=config.get("api_key_env"), headers=dict(config.get("headers") or {}),
+            max_http_retries=int(config.get("max_http_retries", 3)),
+            retry_backoff_s=float(config.get("retry_backoff_s", 0.5)),
+            retry_max_backoff_s=float(config.get("retry_max_backoff_s", 16.0)),
+        )
+    if kind == "gemini_generate_content":
+        return GeminiGenerateContentClient(
+            endpoint=config["endpoint"], model_id=model_id,
+            timeout_s=float(config.get("timeout_s", 120)),
+            api_key_env=config.get("api_key_env"), headers=dict(config.get("headers") or {}),
+            thinking_config=config.get("thinking_config") or config.get("thinkingConfig"),
             max_http_retries=int(config.get("max_http_retries", 3)),
             retry_backoff_s=float(config.get("retry_backoff_s", 0.5)),
             retry_max_backoff_s=float(config.get("retry_max_backoff_s", 16.0)),

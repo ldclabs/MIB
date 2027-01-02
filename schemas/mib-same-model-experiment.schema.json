@@ -54,6 +54,7 @@
           "enum": [
             "http_json",
             "openai_compatible_chat",
+            "gemini_generate_content",
             "subprocess_jsonl",
             "deterministic_stub"
           ]
@@ -338,7 +339,8 @@
               "client": {
                 "enum": [
                   "http_json",
-                  "openai_compatible_chat"
+                  "openai_compatible_chat",
+                  "gemini_generate_content"
                 ]
               }
             }
